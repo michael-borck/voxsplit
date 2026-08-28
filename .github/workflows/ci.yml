@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install light deps (engine deps excluded to keep CI fast)
+        run: |
+          pip install fastapi "uvicorn[standard]" python-multipart httpx pytest ruff
+          pip install --no-deps -e .
+      - name: Lint
+        run: ruff check .
+      - name: Test
+        run: pytest -q
