@@ -1,0 +1,17 @@
+services:
+  voxsplit:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.cuda
+    ports:
+      - "8399:8399"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

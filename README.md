@@ -10,9 +10,28 @@ and stands on the shoulders of that project and its model authors.
 
 ## Status
 
-Proof of concept: upload → separate → play/download stems, with job status
-polling. Works on Apple Silicon (CPU) and any platform supported by
-[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator).
+Working proof of concept: upload → separate with per-job progress → play/download
+stems. Models auto-use the best available accelerator: CUDA on Linux/NVIDIA,
+MPS on Apple Silicon (torch-based models), CPU everywhere.
+
+## Models
+
+Weights are fetched on demand (first use of each model) into `data/models/`
+from the community model repos maintained by the UVR and python-audio-separator
+projects. No manual downloads needed.
+
+| Model | Family | Stems | Notes |
+|---|---|---|---|
+| Mel-Band RoFormer (aufr33/viperx) | RoFormer | 2 | SOTA karaoke quality |
+| Mel-Band RoFormer (becruily) | RoFormer | 2 | SOTA karaoke alt |
+| Mel-Band RoFormer (KimberleyJSN) | RoFormer | 2 | SOTA vocals |
+| UVR-MDX-NET-Inst HQ 3 | MDX-Net | 2 | Fast, high quality |
+| Kim Vocal 2 | MDX-Net | 2 | Vocals, male-leaning |
+| UVR MDXNET Kara 2 | MDX-Net | 2 | Karaoke-optimized |
+| htdemucs_4s | Demucs | 4 | Vocals/drums/bass/other |
+
+Accelerator notes: RoFormer and Demucs run on CUDA/MPS automatically. MDX-Net
+runs via onnxruntime — CPU on macOS, CUDA on Linux with `audio-separator[gpu]`.
 
 ## Quickstart
 
@@ -55,13 +74,23 @@ original app:
 - **Alexandre Défossez & Meta (Demucs)** — Demucs AI code.
 - **Bas Curtiz** — original UVR logo/icon design.
 
+## Deployment (NVIDIA)
+
+On a Linux box with NVIDIA GPUs and Docker + nvidia-container-toolkit:
+
+```bash
+cd deploy
+docker compose up -d --build
+```
+
+Then browse to `http://<box-ip>:8399`. Model weights persist in `deploy/data/`.
+
 ## Roadmap
 
-- [ ] Progress reporting per-job (engine callbacks)
-- [ ] Mel-Band RoFormer models (current SOTA)
-- [ ] Apple Silicon MPS / CoreML acceleration
+- [x] Per-job progress reporting (tqdm hooks on torch models)
+- [x] Mel-Band RoFormer models (current SOTA)
+- [x] Apple Silicon MPS acceleration (automatic for torch models)
 - [ ] Ensemble mode + post-processing (from UVR's playbook)
-- [ ] Docker image with NVIDIA CUDA for homelab/server use
 - [ ] Optional Tauri desktop wrapper
 
 ## License

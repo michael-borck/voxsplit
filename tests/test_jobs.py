@@ -6,9 +6,11 @@ from backend.jobs import JobStore
 
 class FakeEngine:
     @staticmethod
-    def run_separation(input_path, output_dir, model, model_dir):
+    def run_separation(input_path, output_dir, model, model_dir, progress_cb=None):
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        if progress_cb:
+            progress_cb("separating", 50.0)
         stems = []
         for name in ("vocals.wav", "instrumental.wav"):
             p = out_dir / name
@@ -46,6 +48,8 @@ def test_run_job_end_to_end(tmp_path, monkeypatch):
 
     job = store.get(job.id)
     assert job.status == "completed"
+    assert job.phase == "done"
+    assert job.progress == 100.0
     assert len(job.files) == 2
     assert Path(job.files[0]).is_file()
 
@@ -53,7 +57,7 @@ def test_run_job_end_to_end(tmp_path, monkeypatch):
 def test_engine_failure_marks_failed(tmp_path, monkeypatch):
     import backend.jobs as jobs_mod
 
-    def boom(input_path, output_dir, model, model_dir):
+    def boom(input_path, output_dir, model, model_dir, progress_cb=None):
         raise RuntimeError("model exploded")
 
     monkeypatch.setattr(jobs_mod.engine, "run_separation", boom)

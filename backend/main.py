@@ -24,7 +24,7 @@ store = JobStore(output_dir=OUTPUT_DIR, model_dir=MODEL_DIR)
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok", "version": app.version}
+    return {"status": "ok", "version": app.version, "accelerator": engine.detect_accelerator()}
 
 
 @app.get("/api/models")

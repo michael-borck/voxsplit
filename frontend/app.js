@@ -103,6 +103,12 @@ function addJobCard(job) {
   renderJobBody(div, job);
 }
 
+const PHASE_LABELS = {
+  loading_model: "Loading model…",
+  separating: "Separating…",
+  writing: "Writing stems…",
+};
+
 function renderJobBody(card, job) {
   const body = card.querySelector(".job-body");
   const status = card.querySelector(".status");
@@ -127,7 +133,14 @@ function renderJobBody(card, job) {
     body.innerHTML = "";
     body.appendChild(ul);
   } else {
-    body.innerHTML = `<p class="empty">${job.status === "queued" ? "Waiting…" : "Processing…"}</p>`;
+    const phase = PHASE_LABELS[job.phase] || (job.status === "queued" ? "Waiting…" : "Processing…");
+    let bar;
+    if (job.progress != null) {
+      bar = `<div class="bar"><div class="bar-fill" style="width:${job.progress}%"></div></div>`;
+    } else {
+      bar = `<div class="bar"><div class="bar-fill indeterminate"></div></div>`;
+    }
+    body.innerHTML = `<p class="phase">${escapeHtml(phase)}</p>${bar}`;
   }
 }
 

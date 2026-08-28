@@ -17,6 +17,8 @@ class Job:
     filename: str
     model: str
     status: str = "queued"
+    phase: str = "queued"
+    progress: float | None = None
     error: str | None = None
     files: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
@@ -28,6 +30,8 @@ class Job:
             "filename": self.filename,
             "model": self.model,
             "status": self.status,
+            "phase": self.phase,
+            "progress": self.progress,
             "error": self.error,
             "files": self.files,
             "created_at": self.created_at,
@@ -66,13 +70,24 @@ class JobStore:
 
     def _run(self, job: Job, input_path: Path) -> None:
         job.status = "processing"
+
+        def on_progress(phase: str, percent: float | None = None) -> None:
+            with self._lock:
+                job.phase = phase
+                job.progress = percent
+
         try:
             out_dir = self.output_dir / job.id
-            results = engine.run_separation(input_path, out_dir, job.model, self.model_dir)
+            results = engine.run_separation(
+                input_path, out_dir, job.model, self.model_dir, progress_cb=on_progress
+            )
             job.files = [str(p) for p in results]
             job.status = "completed"
+            job.phase = "done"
+            job.progress = 100.0
         except Exception as exc:
             job.status = "failed"
+            job.phase = "error"
             job.error = f"{type(exc).__name__}: {exc}"
         finally:
             job.finished_at = time.time()
