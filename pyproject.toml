@@ -6,6 +6,28 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [{ name = "Michael Borck" }]
+keywords = [
+    "audio",
+    "stems",
+    "source-separation",
+    "vocal-remover",
+    "karaoke",
+    "demucs",
+    "roformer",
+    "music",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+]
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
@@ -22,7 +44,12 @@ dev = [
 ]
 
 [project.scripts]
-voxsplit = "backend.main:serve"
+voxsplit = "backend.main:main"
+
+[project.urls]
+Homepage = "https://voxsplit.borck.dev"
+Repository = "https://github.com/michael-borck/voxsplit"
+Issues = "https://github.com/michael-borck/voxsplit/issues"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -30,6 +57,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["backend*"]
+
+[tool.setuptools.package-data]
+backend = ["frontend/*"]
 
 [tool.ruff]
 line-length = 110

@@ -37,8 +37,14 @@ runs via onnxruntime — CPU on macOS, CUDA on Linux with `audio-separator[gpu]`
 
 ## Quickstart
 
-Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/) (or plain `pip` —
-see note below).
+**From PyPI** (Python 3.10+):
+
+```bash
+pip install voxsplit
+voxsplit            # or: voxsplit serve --port 8399 / --host 0.0.0.0
+```
+
+**From source** (requires [uv](https://docs.astral.sh/uv/), or plain `pip`):
 
 ```bash
 git clone https://github.com/michael-borck/voxsplit

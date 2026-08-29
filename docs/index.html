@@ -111,12 +111,16 @@
   whole album while you make coffee.</p>
 
   <h2>Run it yourself</h2>
+  <p><strong>From PyPI</strong> (Python 3.10+, weights download on first use):</p>
+<pre>pip install voxsplit
+voxsplit</pre>
+  <p class="note">Using uv? <code>uv tool install voxsplit</code>. NVIDIA Linux box? See the repo's <code>deploy/</code> for a CUDA Docker build.</p>
+  <p><strong>From source:</strong></p>
 <pre>git clone https://github.com/michael-borck/voxsplit
 cd voxsplit
 uv venv &amp;&amp; uv pip install -e .
 uvicorn backend.main:app --port 8399</pre>
   <p class="note">Apple Silicon: RoFormer &amp; Demucs models accelerate via MPS automatically.
-  NVIDIA Linux: use <code>deploy/docker-compose.yml</code> for a CUDA build.
   First model use downloads weights once (~1 GB for RoFormer).</p>
 
   <h2>The models</h2>

@@ -21,9 +21,19 @@ Project conventions and environment facts. Read this before running commands.
 ~/.venvs/voxsplit/bin/python -m pytest -q        # unit tests (no torch needed)
 ~/.venvs/voxsplit/bin/python -m ruff check .     # lint
 ~/.venvs/voxsplit/bin/python -m uvicorn backend.main:app --port 8399  # run server
+voxsplit serve --port 8399                       # CLI entry point (pip installs)
 ```
 
 Server: http://127.0.0.1:8399 — `/api/health` reports the detected accelerator.
+`VOXSPLIT_DATA_DIR` overrides the data directory (default: `./data` relative to cwd).
+
+## Releasing to PyPI
+
+- Build from a clean copy on the internal disk — exFAT AppleDouble `._*` files
+  break sdist creation:
+  `rsync -a --exclude='.git' --exclude=data --exclude='._*' --exclude=dist --exclude='*.egg-info' --exclude=__pycache__ . /tmp/opencode/voxsplit-build/ && cd /tmp/opencode/voxsplit-build && uv build`
+- Publish: `uvx twine upload --config-file ~/.pypirc --non-interactive dist/*`
+- Live at: https://pypi.org/project/voxsplit/
 
 ## Architecture facts
 

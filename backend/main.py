@@ -1,3 +1,5 @@
+import argparse
+import os
 import shutil
 from pathlib import Path
 
@@ -8,8 +10,8 @@ from fastapi.staticfiles import StaticFiles
 from backend import engine
 from backend.jobs import JobStore
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("VOXSPLIT_DATA_DIR", Path.cwd() / "data"))
 UPLOAD_DIR = DATA_DIR / "uploads"
 OUTPUT_DIR = DATA_DIR / "output"
 MODEL_DIR = DATA_DIR / "models"
@@ -94,7 +96,26 @@ def job_file(job_id: str, name: str) -> FileResponse:
 app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
 
 
-def serve() -> None:
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="voxsplit",
+        description="Local-first AI stem separation server",
+    )
+    parser.add_argument("command", nargs="?", default="serve", choices=["serve"])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8399)
+    try:
+        from importlib.metadata import version
+
+        parser.add_argument("--version", action="version", version=f"voxsplit {version('voxsplit')}")
+    except Exception:
+        pass
+    args = parser.parse_args()
+
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8399)
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
