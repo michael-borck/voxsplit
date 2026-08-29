@@ -6,9 +6,26 @@ Local-first AI stem separation with a modern web UI. Drop in a song, get back
 vocals, instrumental, or full 4-stem splits — everything runs on your own
 machine, no accounts, no uploads to the cloud.
 
-VoxSplit is a greenfield web app built on proven open-source separation
-engines. It is inspired by [Ultimate Vocal Remover GUI](https://github.com/Anjok07/ultimatevocalremovergui)
-and stands on the shoulders of that project and its model authors.
+## Why VoxSplit?
+
+The separation *engines* are already excellent and maintained —
+[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator),
+[Demucs](https://github.com/facebookresearch/demucs), and the RoFormer model
+ecosystem — but they are libraries and CLIs with no UI. The existing GUI
+([UVR5](https://github.com/Anjok07/ultimatevocalremovergui)) is a desktop
+tkinter app whose development has stalled. VoxSplit fills that gap: a modern,
+installable web app over proven headless engines. It stands on their shoulders;
+see [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md).
+
+## Use cases
+
+- **Songs** — extract vocals or instrumentals for covers, sampling, karaoke, or
+  DJ work. Start with the Mel-Band RoFormer karaoke/vocals models (SOTA quality)
+  or the fast MDX-Net models. Demucs gives full 4-stem splits.
+- **Interviews & clips** — pull clean speech out of show segments, podcasts, or
+  field recordings with music, noise, or effects in the background. Use the
+  **Denoise** model to suppress everything that isn't speech, then De-Reverb
+  variants (available via the engine) for echoey rooms.
 
 ## Status
 
@@ -27,6 +44,7 @@ projects. No manual downloads needed.
 | Mel-Band RoFormer (aufr33/viperx) | RoFormer | 2 | SOTA karaoke quality |
 | Mel-Band RoFormer (becruily) | RoFormer | 2 | SOTA karaoke alt |
 | Mel-Band RoFormer (KimberleyJSN) | RoFormer | 2 | SOTA vocals |
+| Mel-Band RoFormer Denoise (aufr33) | RoFormer | 2 | Speech cleanup: interviews, clips |
 | UVR-MDX-NET-Inst HQ 3 | MDX-Net | 2 | Fast, high quality |
 | Kim Vocal 2 | MDX-Net | 2 | Vocals, male-leaning |
 | UVR MDXNET Kara 2 | MDX-Net | 2 | Karaoke-optimized |
@@ -76,18 +94,10 @@ browser (vanilla JS) ──► FastAPI (backend/main.py)
 
 ## Credits
 
-This project exists because of the people who built the models and the
-original app:
-
-- **Anjok07 & aufr33** — [Ultimate Vocal Remover GUI](https://github.com/Anjok07/ultimatevocalremovergui),
-  the project that made high-quality local stem separation accessible.
-- **nomadkaraoke** — [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator),
-  the maintained headless engine VoxSplit wraps.
-- **ZFTurbo** — MDX23C weights and [Music-Source-Separation-Training](https://github.com/ZFTurbo/Music-Source-Separation-Training).
-- **Kuielab & Woosung Choi** — original MDX-Net AI code.
-- **tsurumeso** — original VR architecture code.
-- **Alexandre Défossez & Meta (Demucs)** — Demucs AI code.
-- **Bas Curtiz** — original UVR logo/icon design.
+VoxSplit is a thin layer over much larger work. Full attribution for the
+engines, models, and people behind it lives in
+[ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) — please read it before
+redistributing.
 
 ## Deployment (NVIDIA)
 

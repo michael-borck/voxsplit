@@ -31,6 +31,12 @@ MODELS = [
         "stems": 2,
         "note": "SOTA vocals (~1GB download)",
     },
+    {
+        "id": "denoise_mel_band_roformer_aufr33_sdr_27.9959.ckpt",
+        "family": "Mel-Band RoFormer",
+        "stems": 2,
+        "note": "Speech/noise cleanup for interviews & clips",
+    },
     {"id": "htdemucs_4s.yaml", "family": "Demucs", "stems": 4, "note": "Vocals/drums/bass/other"},
 ]
 
