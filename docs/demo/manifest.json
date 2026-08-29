@@ -1,0 +1,18 @@
+{
+  "label": "Placeholder \u2014 synth chords",
+  "note": "30-second clip, straight from the model",
+  "clips": [
+    {
+      "title": "Original mix",
+      "file": "demo/original.opus"
+    },
+    {
+      "title": "Vocals \u2014 UVR-MDX-NET-Inst_HQ_3",
+      "file": "demo/vocals.opus"
+    },
+    {
+      "title": "Instrumental",
+      "file": "demo/instrumental.opus"
+    }
+  ]
+}

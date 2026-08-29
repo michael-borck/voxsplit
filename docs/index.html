@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VoxSplit — hear it before you host it</title>
+<meta name="description" content="Local-first AI stem separation. Listen to real separation output, then run it on your own hardware." />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>🎙️</text></svg>" />
+<style>
+  :root {
+    --bg: #0f1115;
+    --card: #171a21;
+    --border: #262b36;
+    --text: #e6e9ef;
+    --muted: #8b93a3;
+    --accent: #7c6cff;
+    --accent-2: #4ecdc4;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 1rem; }
+  header { text-align: center; padding: 4rem 1rem 2rem; }
+  h1 { font-size: clamp(2.2rem, 6vw, 3.2rem); margin: 0; letter-spacing: -0.03em; }
+  .accent { color: var(--accent); }
+  .accent2 { color: var(--accent-2); }
+  .tagline { color: var(--muted); font-size: 1.2rem; margin: 0.75rem auto 0; max-width: 34rem; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 1.5rem;
+    margin: 1.5rem 0;
+  }
+  .clip { padding: 0.9rem 0; border-top: 1px solid var(--border); }
+  .clip:first-of-type { border-top: none; }
+  .clip-title { font-weight: 600; margin-bottom: 0.4rem; }
+  .clip-title small { color: var(--muted); font-weight: 400; }
+  audio { width: 100%; height: 40px; }
+  h2 { font-size: 1.3rem; margin-top: 2.5rem; }
+  code, pre {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.9em;
+  }
+  pre {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1rem 1.25rem;
+    overflow-x: auto;
+    color: var(--accent-2);
+  }
+  .note { color: var(--muted); font-size: 0.85rem; }
+  .cta {
+    display: inline-block;
+    background: var(--accent);
+    color: #fff;
+    text-decoration: none;
+    font-weight: 600;
+    padding: 0.7rem 1.4rem;
+    border-radius: 10px;
+    margin: 0.5rem 0.5rem 0.5rem 0;
+  }
+  .cta.secondary {
+    background: transparent;
+    border: 1px solid var(--accent-2);
+    color: var(--accent-2);
+  }
+  .cta:hover { filter: brightness(1.15); }
+  footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.8rem;
+    padding: 2.5rem 1rem;
+  }
+  footer a { color: var(--accent-2); }
+  .badge { display: inline-block; background: var(--card); border: 1px solid var(--border); color: var(--muted); border-radius: 999px; padding: 0.15rem 0.8rem; font-size: 0.8rem; margin: 0 0.25rem 0.5rem 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="accent">Vox</span>Split</h1>
+  <p class="tagline">Local-first AI stem separation. Drop in a song, get studio-grade
+  vocals and instrumentals — <span class="accent2">on your own hardware</span>, no accounts, no cloud uploads.</p>
+  <p>
+    <span class="badge">MIT licensed</span>
+    <span class="badge">CUDA &amp; Apple Silicon</span>
+    <span class="badge">SOTA RoFormer models</span>
+  </p>
+  <a class="cta" href="https://github.com/michael-borck/voxsplit#quickstart">Self-host in 3 commands</a>
+  <a class="cta secondary" href="https://github.com/michael-borck/voxsplit">View source</a>
+</header>
+
+<main>
+  <section class="card" id="player">
+    <h2 style="margin-top:0">Hear it first</h2>
+    <p class="note">Real separation output from VoxSplit. Listen to the original, then
+    the extracted stems — same 30-second clip, no touch-ups.</p>
+    <div id="clips"><p class="note">Loading demo…</p></div>
+  </section>
+
+  <h2>Why local-first?</h2>
+  <p>Your music never leaves your machine. No upload queues, no per-minute fees,
+  no expiry links — just a FastAPI service and your GPU doing the work. Batch a
+  whole album while you make coffee.</p>
+
+  <h2>Run it yourself</h2>
+<pre>git clone https://github.com/michael-borck/voxsplit
+cd voxsplit
+uv venv &amp;&amp; uv pip install -e .
+uvicorn backend.main:app --port 8399</pre>
+  <p class="note">Apple Silicon: RoFormer &amp; Demucs models accelerate via MPS automatically.
+  NVIDIA Linux: use <code>deploy/docker-compose.yml</code> for a CUDA build.
+  First model use downloads weights once (~1 GB for RoFormer).</p>
+
+  <h2>The models</h2>
+  <p>On-demand weights from the UVR / python-audio-separator ecosystem:
+  Mel-Band RoFormer (current SOTA for karaoke/vocals), UVR's MDX-Net line,
+  and Demucs 4-stem — all selected per job from the web UI.</p>
+</main>
+
+<footer>
+  Inspired by <a href="https://github.com/Anjok07/ultimatevocalremovergui">Ultimate Vocal Remover</a>
+  · powered by <a href="https://github.com/nomadkaraoke/python-audio-separator">python-audio-separator</a>
+  · <a href="https://github.com/michael-borck/voxsplit">source code</a>
+</footer>
+
+<script>
+fetch("demo/manifest.json")
+  .then((r) => r.json())
+  .then((m) => {
+    const el = document.getElementById("clips");
+    el.innerHTML = "";
+    const head = document.createElement("p");
+    head.className = "clip-title";
+    head.innerHTML = `${escapeHtml(m.label)} <small>· ${escapeHtml(m.note)}</small>`;
+    el.appendChild(head);
+    for (const c of m.clips) {
+      const div = document.createElement("div");
+      div.className = "clip";
+      div.innerHTML = `
+        <div class="clip-title"><small>${escapeHtml(c.title)}</small></div>
+        <audio controls preload="none" src="${encodeURI(c.file)}"></audio>`;
+      el.appendChild(div);
+    }
+  })
+  .catch(() => {
+    document.getElementById("clips").innerHTML =
+      '<p class="note">Demo clips not found — run scripts/prepare_demo.py</p>';
+  });
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+</script>
+</body>
+</html>
