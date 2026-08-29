@@ -1,5 +1,7 @@
 # VoxSplit
 
+**[voxsplit.borck.dev](https://voxsplit.borck.dev)** — hear real separation output, then self-host.
+
 Local-first AI stem separation with a modern web UI. Drop in a song, get back
 vocals, instrumental, or full 4-stem splits — everything runs on your own
 machine, no accounts, no uploads to the cloud.
