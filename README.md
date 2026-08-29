@@ -37,12 +37,19 @@ runs via onnxruntime — CPU on macOS, CUDA on Linux with `audio-separator[gpu]`
 
 ## Quickstart
 
+Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/) (or plain `pip` —
+see note below).
+
 ```bash
+git clone https://github.com/michael-borck/voxsplit
+cd voxsplit
 uv venv
 source .venv/bin/activate
 uv pip install -e .
-voxsplit            # or: uvicorn backend.main:app --port 8399
+voxsplit
 ```
+
+Without uv: `python3 -m venv .venv && source .venv/bin/activate && pip install -e .`
 
 Open http://127.0.0.1:8399, drop a `.wav`/`.mp3`/`.flac`, pick a model, hit
 **Split**. The first run downloads the selected model (~60 MB) to `data/models/`.
