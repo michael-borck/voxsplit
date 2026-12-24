@@ -2,16 +2,26 @@ FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 
 WORKDIR /app
 
-ENV PIP_NO_CACHE_DIR=1
+ENV PIP_NO_CACHE_DIR=1 \
+    VOXSPLIT_DATA_DIR=/app/data
 
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md LICENSE ./
-COPY backend ./backend
-COPY frontend ./frontend
+COPY voxsplit ./voxsplit
 
-RUN pip install --no-deps -e . && pip install "audio-separator[gpu]" audioread
+RUN pip install \
+    "fastapi>=0.115" \
+    "uvicorn[standard]>=0.30" \
+    "python-multipart>=0.0.9" \
+    "audio-separator[gpu]>=0.30" \
+    "audioread>=3.0" \
+    "faster-whisper>=1.0" \
+    && pip install --no-deps -e .
 
 EXPOSE 8399
 
-CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8399"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8399/api/health', timeout=3)"
+
+CMD ["voxsplit", "serve", "--host", "0.0.0.0", "--port", "8399"]

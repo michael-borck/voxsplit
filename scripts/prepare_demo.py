@@ -17,7 +17,7 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from backend import engine  # noqa: E402
+from voxsplit import engine  # noqa: E402
 
 CLIP_SECONDS = 30
 DEMO_DIR = BASE_DIR / "docs" / "demo"

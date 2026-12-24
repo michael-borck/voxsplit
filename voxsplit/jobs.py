@@ -1,0 +1,449 @@
+"""Thread-safe job store with JSON persistence, cleanup, and a 1-worker queue."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import threading
+import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from voxsplit import engine, karaoke
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Job:
+    id: str
+    filename: str
+    model: str
+    output_format: str = engine.DEFAULT_OUTPUT_FORMAT
+    status: str = "queued"
+    phase: str = "queued"
+    progress: float | None = None
+    error: str | None = None
+    files: list[str] = field(default_factory=list)
+    karaoke: bool = False
+    karaoke_files: dict | None = None
+    karaoke_error: str | None = None
+    created_at: float = field(default_factory=time.time)
+    started_at: float | None = None
+    finished_at: float | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "filename": self.filename,
+            "model": self.model,
+            "output_format": self.output_format,
+            "status": self.status,
+            "phase": self.phase,
+            "progress": self.progress,
+            "error": self.error,
+            "files": list(self.files),
+            "karaoke": self.karaoke,
+            "karaoke_files": dict(self.karaoke_files) if self.karaoke_files else None,
+            "karaoke_error": self.karaoke_error,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+    def copy(self) -> Job:
+        return Job(
+            id=self.id,
+            filename=self.filename,
+            model=self.model,
+            output_format=self.output_format,
+            status=self.status,
+            phase=self.phase,
+            progress=self.progress,
+            error=self.error,
+            files=list(self.files),
+            karaoke=self.karaoke,
+            karaoke_files=dict(self.karaoke_files) if self.karaoke_files else None,
+            karaoke_error=self.karaoke_error,
+            created_at=self.created_at,
+            started_at=self.started_at,
+            finished_at=self.finished_at,
+        )
+
+    def allowed_filenames(self) -> set[str]:
+        names = set(self.files)
+        if self.karaoke_files:
+            for key in ("mp3", "lrc", "zip"):
+                val = self.karaoke_files.get(key)
+                if val:
+                    names.add(str(val))
+        return names
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Job:
+        kf = data.get("karaoke_files")
+        return cls(
+            id=str(data["id"]),
+            filename=str(data.get("filename", "upload")),
+            model=str(data.get("model", engine.DEFAULT_MODEL)),
+            output_format=str(data.get("output_format", engine.DEFAULT_OUTPUT_FORMAT)).upper(),
+            status=str(data.get("status", "failed")),
+            phase=str(data.get("phase", "error")),
+            progress=data.get("progress"),
+            error=data.get("error"),
+            files=[Path(f).name for f in data.get("files", [])],
+            karaoke=bool(data.get("karaoke", False)),
+            karaoke_files=dict(kf) if isinstance(kf, dict) else None,
+            karaoke_error=data.get("karaoke_error"),
+            created_at=float(data.get("created_at", time.time())),
+            started_at=data.get("started_at"),
+            finished_at=data.get("finished_at"),
+        )
+
+
+class JobStore:
+    def __init__(self, output_dir: Path, model_dir: Path, state_file: Path | None = None):
+        self._jobs: dict[str, Job] = {}
+        self._futures: dict[str, Future] = {}
+        self._input_paths: dict[str, Path] = {}
+        self._cancelled: set[str] = set()
+        self._lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voxsplit-worker")
+        self.output_dir = output_dir
+        self.model_dir = model_dir
+        self.state_file = state_file if state_file is not None else (output_dir.parent / "jobs.json")
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if not self.state_file.is_file():
+            return
+        try:
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to load job state from %s: %s", self.state_file, exc)
+            return
+        if not isinstance(raw, list):
+            return
+
+        dirty = False
+        now = time.time()
+        with self._lock:
+            for item in raw:
+                if not isinstance(item, dict) or "id" not in item:
+                    dirty = True
+                    continue
+                try:
+                    job = Job.from_dict(item)
+                except Exception:
+                    dirty = True
+                    continue
+                if job.status in ("queued", "processing"):
+                    job.status = "failed"
+                    job.phase = "error"
+                    job.error = "Interrupted by server restart"
+                    job.finished_at = now
+                    dirty = True
+                elif job.status == "completed":
+                    job_dir = self.output_dir / job.id
+                    existing = [name for name in job.files if (job_dir / name).is_file()]
+                    if not existing:
+                        dirty = True
+                        continue
+                    if len(existing) != len(job.files):
+                        job.files = existing
+                        dirty = True
+                    if job.karaoke_files:
+                        needed = [job.karaoke_files.get(k) for k in ("mp3", "lrc", "zip")]
+                        if not all(n and (job_dir / str(n)).is_file() for n in needed):
+                            job.karaoke_files = None
+                            dirty = True
+                self._jobs[job.id] = job
+            if dirty:
+                self._save_state_locked()
+
+    def _save_state_locked(self) -> None:
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = [
+                j.to_dict()
+                for j in sorted(self._jobs.values(), key=lambda item: item.created_at, reverse=True)
+            ]
+            tmp = self.state_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_file)
+        except Exception as exc:
+            logger.warning("Failed to persist job state to %s: %s", self.state_file, exc)
+
+    def create(
+        self,
+        filename: str,
+        model: str,
+        output_format: str = engine.DEFAULT_OUTPUT_FORMAT,
+        job_id: str | None = None,
+        karaoke_enabled: bool = False,
+    ) -> Job:
+        job = Job(
+            id=job_id or uuid.uuid4().hex[:12],
+            filename=filename,
+            model=model,
+            output_format=output_format.upper(),
+            karaoke=karaoke_enabled,
+        )
+        with self._lock:
+            self._jobs[job.id] = job
+            self._save_state_locked()
+            return job.copy()
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return job.copy() if job is not None else None
+
+    def list(self) -> list[Job]:
+        with self._lock:
+            return [
+                j.copy()
+                for j in sorted(self._jobs.values(), key=lambda item: item.created_at, reverse=True)
+            ]
+
+    def submit(
+        self,
+        job: Job | str,
+        input_path: Path,
+        karaoke_opts: dict | None = None,
+    ) -> None:
+        job_id = job.id if isinstance(job, Job) else job
+        with self._lock:
+            if job_id not in self._jobs or job_id in self._cancelled:
+                return
+            self._input_paths[job_id] = input_path
+            future = self._executor.submit(self._run, job_id, input_path, karaoke_opts)
+            self._futures[job_id] = future
+
+    def submit_karaoke(
+        self,
+        job_id: str,
+        title: str | None = None,
+        artist: str | None = None,
+        lyrics_text: str | None = None,
+        whisper_model: str = karaoke.DEFAULT_WHISPER_MODEL,
+        language: str | None = None,
+    ) -> Job:
+        """Queue Karaoke Stage packaging for an already-completed job."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError("Job not found")
+            if job.status != "completed" or not job.files:
+                raise ValueError("Job must be completed with output stems before karaoke prep")
+            job.karaoke = True
+            job.karaoke_error = None
+            job.status = "processing"
+            job.phase = "packaging"
+            job.progress = None
+            opts = {
+                "title": title or karaoke.sanitize_song_title(job.filename),
+                "artist": artist,
+                "lyrics": lyrics_text,
+                "whisper_model": whisper_model,
+                "language": language,
+            }
+            future = self._executor.submit(self._run_karaoke_only, job_id, opts)
+            self._futures[job_id] = future
+            self._save_state_locked()
+            return job.copy()
+
+    def update_karaoke_lrc(self, job_id: str, new_lrc_text: str) -> dict:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError("Job not found")
+            if not job.karaoke_files:
+                raise ValueError("Job does not have a Karaoke Stage pack yet")
+            meta = dict(job.karaoke_files)
+
+        updated = karaoke.update_karaoke_lrc(self.output_dir / job_id, meta, new_lrc_text)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.karaoke_files = updated
+                job.karaoke_error = None
+                self._save_state_locked()
+        return updated
+
+    def delete(self, job_id: str) -> bool:
+        with self._lock:
+            if job_id not in self._jobs:
+                return False
+            self._jobs.pop(job_id, None)
+            self._cancelled.add(job_id)
+            future = self._futures.pop(job_id, None)
+            input_path = self._input_paths.get(job_id)
+            can_cleanup_now = True if future is None else future.cancel()
+            if can_cleanup_now:
+                self._input_paths.pop(job_id, None)
+                self._cancelled.discard(job_id)
+            self._save_state_locked()
+
+        if can_cleanup_now:
+            if input_path is not None:
+                input_path.unlink(missing_ok=True)
+            shutil.rmtree(self.output_dir / job_id, ignore_errors=True)
+        return True
+
+    def remove(self, job_id: str) -> None:
+        self.delete(job_id)
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        engine.clear_model_cache()
+        karaoke._clear_whisper_cache()
+
+    def _make_progress_cb(self, job_id: str):
+        def on_progress(phase: str, percent: float | None = None) -> None:
+            with self._lock:
+                current = self._jobs.get(job_id)
+                if current is not None:
+                    current.phase = phase
+                    current.progress = percent
+
+        return on_progress
+
+    def _run(self, job_id: str, input_path: Path, karaoke_opts: dict | None = None) -> None:
+        with self._lock:
+            if job_id in self._cancelled or job_id not in self._jobs:
+                should_run = False
+            else:
+                should_run = True
+                job = self._jobs[job_id]
+                job.status = "processing"
+                job.started_at = time.time()
+                model = job.model
+                output_format = job.output_format
+                filename = job.filename
+                do_karaoke = job.karaoke or karaoke_opts is not None
+
+        if not should_run:
+            input_path.unlink(missing_ok=True)
+            shutil.rmtree(self.output_dir / job_id, ignore_errors=True)
+            with self._lock:
+                self._input_paths.pop(job_id, None)
+                self._futures.pop(job_id, None)
+                self._cancelled.discard(job_id)
+            return
+
+        on_progress = self._make_progress_cb(job_id)
+
+        try:
+            out_dir = self.output_dir / job_id
+            results = engine.run_separation(
+                input_path,
+                out_dir,
+                model,
+                self.model_dir,
+                progress_cb=on_progress,
+                output_format=output_format,
+            )
+            stem_paths = [Path(p) for p in results]
+            filenames = [p.name for p in stem_paths]
+
+            karaoke_files: dict | None = None
+            karaoke_error: str | None = None
+            if do_karaoke:
+                with self._lock:
+                    cancelled = job_id in self._cancelled
+                if not cancelled:
+                    opts = karaoke_opts or {}
+                    try:
+                        karaoke_files = karaoke.build_karaoke_bundle(
+                            output_dir=out_dir,
+                            stem_paths=stem_paths,
+                            model_dir=self.model_dir,
+                            title=opts.get("title") or karaoke.sanitize_song_title(filename),
+                            artist=opts.get("artist"),
+                            lyrics_text=opts.get("lyrics"),
+                            whisper_model=opts.get("whisper_model") or karaoke.DEFAULT_WHISPER_MODEL,
+                            language=opts.get("language"),
+                            progress_cb=on_progress,
+                        )
+                    except Exception as k_exc:
+                        logger.warning("Karaoke prep failed for job %s: %s", job_id, k_exc)
+                        karaoke_error = f"{type(k_exc).__name__}: {k_exc}"
+
+            with self._lock:
+                current = self._jobs.get(job_id)
+                if current is not None and job_id not in self._cancelled:
+                    current.files = filenames
+                    current.karaoke_files = karaoke_files
+                    current.karaoke_error = karaoke_error
+                    current.status = "completed"
+                    current.phase = "done"
+                    current.progress = 100.0
+                    current.finished_at = time.time()
+                    self._save_state_locked()
+        except Exception as exc:
+            with self._lock:
+                current = self._jobs.get(job_id)
+                if current is not None and job_id not in self._cancelled:
+                    current.status = "failed"
+                    current.phase = "error"
+                    current.error = f"{type(exc).__name__}: {exc}"
+                    current.finished_at = time.time()
+                    self._save_state_locked()
+        finally:
+            input_path.unlink(missing_ok=True)
+            with self._lock:
+                self._input_paths.pop(job_id, None)
+                self._futures.pop(job_id, None)
+                was_cancelled = job_id in self._cancelled
+                self._cancelled.discard(job_id)
+            if was_cancelled:
+                shutil.rmtree(self.output_dir / job_id, ignore_errors=True)
+
+    def _run_karaoke_only(self, job_id: str, opts: dict) -> None:
+        with self._lock:
+            if job_id in self._cancelled or job_id not in self._jobs:
+                return
+            job = self._jobs[job_id]
+            out_dir = self.output_dir / job_id
+            stem_paths = [out_dir / name for name in job.files]
+
+        on_progress = self._make_progress_cb(job_id)
+        karaoke_files: dict | None = None
+        karaoke_error: str | None = None
+        try:
+            karaoke_files = karaoke.build_karaoke_bundle(
+                output_dir=out_dir,
+                stem_paths=stem_paths,
+                model_dir=self.model_dir,
+                title=opts["title"],
+                artist=opts.get("artist"),
+                lyrics_text=opts.get("lyrics"),
+                whisper_model=opts.get("whisper_model") or karaoke.DEFAULT_WHISPER_MODEL,
+                language=opts.get("language"),
+                progress_cb=on_progress,
+            )
+        except Exception as exc:
+            logger.warning("Post-hoc karaoke prep failed for job %s: %s", job_id, exc)
+            karaoke_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            with self._lock:
+                current = self._jobs.get(job_id)
+                self._futures.pop(job_id, None)
+                was_cancelled = job_id in self._cancelled
+                self._cancelled.discard(job_id)
+                if current is not None and not was_cancelled:
+                    if karaoke_files is not None:
+                        current.karaoke_files = karaoke_files
+                    current.karaoke_error = karaoke_error
+                    current.status = "completed"
+                    current.phase = "done"
+                    current.progress = 100.0
+                    current.finished_at = time.time()
+                    self._save_state_locked()
+            if was_cancelled:
+                shutil.rmtree(self.output_dir / job_id, ignore_errors=True)

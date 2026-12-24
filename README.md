@@ -48,14 +48,17 @@ projects. No manual downloads needed.
 | UVR-MDX-NET-Inst HQ 3 | MDX-Net | 2 | Fast, high quality |
 | Kim Vocal 2 | MDX-Net | 2 | Vocals, male-leaning |
 | UVR MDXNET Kara 2 | MDX-Net | 2 | Karaoke-optimized |
-| htdemucs_4s | Demucs | 4 | Vocals/drums/bass/other |
+| htdemucs | Demucs | 4 | Fast 4-stem: vocals/drums/bass/other |
+| htdemucs_ft | Demucs | 4 | Fine-tuned 4-stem: higher quality, slower |
 
 Accelerator notes: RoFormer and Demucs run on CUDA/MPS automatically. MDX-Net
 runs via onnxruntime — CPU on macOS, CUDA on Linux with `audio-separator[gpu]`.
 
 ## Quickstart
 
-**From PyPI** (Python 3.10+):
+**Prerequisites**: Python 3.10+ and [ffmpeg](https://ffmpeg.org) on `PATH` (e.g. `brew install ffmpeg` on macOS, `apt install ffmpeg` on Ubuntu/Debian).
+
+**From PyPI**:
 
 ```bash
 pip install voxsplit
@@ -75,16 +78,38 @@ voxsplit
 
 Without uv: `python3 -m venv .venv && source .venv/bin/activate && pip install -e .`
 
-Open http://127.0.0.1:8399, drop a `.wav`/`.mp3`/`.flac`, pick a model, hit
-**Split**. The first run downloads the selected model (~60 MB) to `data/models/`.
+Open http://127.0.0.1:8399, drop a `.wav`/`.mp3`/`.flac`, pick a model and output format (`WAV`/`FLAC`/`MP3`), and hit **Split**. The first run downloads the selected model (~60 MB for MDX-Net, ~1 GB for RoFormer) to `data/models/`.
+
+### Configuration
+
+- `VOXSPLIT_DATA_DIR` — data directory for uploads, outputs, `jobs.json`, and model weights (default: `./data`).
+- `VOXSPLIT_MAX_UPLOAD_MB` — upload size limit in MB (default: `500`).
+- `VOXSPLIT_API_TOKEN` — optional bearer / `X-API-Key` token for protecting shared LAN deployments.
+
+## Karaoke Stage prep (`.mp3` + word-timed `.lrc`)
+
+VoxSplit can prepare ready-to-import song packs (`<Title>.mp3` + word-timed Enhanced `<Title>.lrc`) for [Karaoke Stage](https://github.com/retroverse-studios/karaoke-stage):
+
+- Install with the optional Whisper extra for automatic word-timed `.lrc` generation from isolated vocals:
+  ```bash
+  pip install 'voxsplit[karaoke]'
+  ```
+  (Without `faster-whisper`, you can still paste existing timed `.lrc` lyrics to bundle cleanly with the instrumental `.mp3`.)
+- **Web UI**: toggle **Prep Karaoke Stage pack** before splitting (or click **Prep Karaoke Pack** on any finished job), edit lyrics inline if needed, and download the `.zip` (or `.mp3`/`.lrc` individually).
+- **Batch CLI**:
+  ```bash
+  voxsplit karaoke song1.mp3 song2.flac --out-dir ./karaoke-pack
+  ```
+  Then import `./karaoke-pack` in Karaoke Stage via **Add Song → Select Folder**.
 
 ## Architecture
 
 ```
-browser (vanilla JS) ──► FastAPI (backend/main.py)
-                            ├── jobs.py     thread-safe job store, 1-worker queue
-                            ├── engine.py   python-audio-separator wrapper (lazy import)
-                            └── data/       uploads, outputs, model weights
+browser (vanilla JS) ──► FastAPI (voxsplit/main.py)
+                            ├── jobs.py     thread-safe job store, JSON persistence, 1-worker queue
+                            ├── engine.py   python-audio-separator wrapper (lazy import + model cache)
+                            ├── karaoke.py  MP3 backing track, Enhanced LRC (faster-whisper), ZIP pack
+                            └── data/       uploads (auto-cleaned), outputs, jobs.json, model weights
 ```
 
 - **REST API**: `POST /api/jobs` (upload + model), `GET /api/jobs/{id}` (status),

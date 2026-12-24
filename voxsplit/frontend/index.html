@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoxSplit — AI Stem Separation</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <h1><span class="accent">Vox</span>Split</h1>
+    <p class="tagline">Local-first AI stem separation &amp; Karaoke Stage prep</p>
+    <div id="status-bar" class="status-bar" aria-live="polite"></div>
+  </header>
+
+  <main>
+    <div id="warning-banner" class="banner warning" role="status" hidden></div>
+
+    <section class="card" id="dropzone" aria-label="Upload a song">
+      <input type="file" id="file-input" accept=".wav,.mp3,.flac,.ogg,.m4a,.aac,.wma" hidden />
+      <p class="drop-msg">Drop an audio file here, or <button type="button" class="link" id="browse">browse</button></p>
+      <p class="file-name" id="file-name"></p>
+      <p class="upload-error" id="upload-error" role="alert" hidden></p>
+
+      <div class="controls">
+        <label for="model-select">Model</label>
+        <select id="model-select" disabled>
+          <option value="">Loading models…</option>
+        </select>
+        <label for="format-select">Format</label>
+        <select id="format-select">
+          <option value="WAV">WAV</option>
+          <option value="FLAC">FLAC</option>
+          <option value="MP3">MP3</option>
+        </select>
+        <button type="button" id="split-btn" class="primary" disabled>Split</button>
+      </div>
+
+      <div class="karaoke-toggle-row">
+        <label class="checkbox-label">
+          <input type="checkbox" id="karaoke-toggle" />
+          <span>Prep Karaoke Stage pack (<code>&lt;Title&gt;.mp3</code> + word-timed <code>.lrc</code>)</span>
+        </label>
+      </div>
+
+      <div id="karaoke-options" class="karaoke-options" hidden>
+        <p id="karaoke-hint" class="karaoke-hint" hidden></p>
+        <div class="karaoke-grid">
+          <label>
+            <span>Song title</span>
+            <input type="text" id="karaoke-title" placeholder="Auto from filename" />
+          </label>
+          <label>
+            <span>Artist (optional)</span>
+            <input type="text" id="karaoke-artist" placeholder="For [ar:] LRC tag" />
+          </label>
+          <label>
+            <span>Whisper model</span>
+            <select id="whisper-model">
+              <option value="tiny">tiny (fastest)</option>
+              <option value="base">base</option>
+              <option value="small" selected>small (recommended)</option>
+              <option value="medium">medium</option>
+              <option value="large-v3">large-v3 (most accurate)</option>
+            </select>
+          </label>
+          <label>
+            <span>Language (optional)</span>
+            <input type="text" id="karaoke-lang" placeholder="auto (or en, es, ja…)" maxlength="10" />
+          </label>
+        </div>
+        <label class="lyrics-field">
+          <span>Lyrics (optional — paste timed <code>.lrc</code> to pair directly, or plain text to guide AI transcription)</span>
+          <textarea id="karaoke-lyrics" rows="3" placeholder="[00:12.50]Paste timed .lrc here, or plain lyrics text…"></textarea>
+        </label>
+      </div>
+    </section>
+
+    <section id="jobs">
+      <h2>Jobs</h2>
+      <div id="job-list" class="job-list">
+        <p class="empty">No jobs yet — split your first song above.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>
+      VoxSplit is free software (MIT). Powered by
+      <a href="https://github.com/nomadkaraoke/python-audio-separator" target="_blank" rel="noopener">python-audio-separator</a>.
+      Inspired by <a href="https://github.com/Anjok07/ultimatevocalremovergui" target="_blank" rel="noopener">Ultimate Vocal Remover</a>.
+    </p>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

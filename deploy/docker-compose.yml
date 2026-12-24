@@ -5,6 +5,11 @@ services:
       dockerfile: deploy/Dockerfile.cuda
     ports:
       - "8399:8399"
+    environment:
+      - VOXSPLIT_DATA_DIR=/app/data
+      # Optional: protect LAN deployments with a shared bearer/X-API-Key token
+      # - VOXSPLIT_API_TOKEN=change-me
+      # - VOXSPLIT_MAX_UPLOAD_MB=500
     volumes:
       - ./data:/app/data
     restart: unless-stopped

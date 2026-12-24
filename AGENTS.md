@@ -20,7 +20,7 @@ Project conventions and environment facts. Read this before running commands.
 ```bash
 ~/.venvs/voxsplit/bin/python -m pytest -q        # unit tests (no torch needed)
 ~/.venvs/voxsplit/bin/python -m ruff check .     # lint
-~/.venvs/voxsplit/bin/python -m uvicorn backend.main:app --port 8399  # run server
+~/.venvs/voxsplit/bin/python -m uvicorn voxsplit.main:app --port 8399  # run server
 voxsplit serve --port 8399                       # CLI entry point (pip installs)
 ```
 
@@ -37,7 +37,7 @@ Server: http://127.0.0.1:8399 — `/api/health` reports the detected accelerator
 
 ## Architecture facts
 
-- Engine = `python-audio-separator` (lazy-imported in `backend/engine.py` so CI stays
+- Engine = `python-audio-separator` (lazy-imported in `voxsplit/engine.py` so CI stays
   torch-free — keep all heavy imports inside functions).
 - Model IDs must match filenames in the installed package's `audio_separator/models.json`
   (inspect it before adding models to the curated list).
