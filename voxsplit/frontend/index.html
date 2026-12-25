@@ -68,11 +68,25 @@
             <span>Language (optional)</span>
             <input type="text" id="karaoke-lang" placeholder="auto (or en, es, ja…)" maxlength="10" />
           </label>
+          <label>
+            <span>Guide vocal blend</span>
+            <select id="karaoke-guide">
+              <option value="0" selected>None (0% — pure backing)</option>
+              <option value="0.12">Subtle (12% — soft melody guide)</option>
+              <option value="0.2">Medium (20% — clear guide)</option>
+              <option value="0.3">Strong (30% — practice)</option>
+            </select>
+          </label>
         </div>
-        <label class="lyrics-field">
-          <span>Lyrics (optional — paste timed <code>.lrc</code> to pair directly, or plain text to guide AI transcription)</span>
-          <textarea id="karaoke-lyrics" rows="3" placeholder="[00:12.50]Paste timed .lrc here, or plain lyrics text…"></textarea>
-        </label>
+        <div class="lyrics-field">
+          <div class="lyrics-label-row">
+            <span>Lyrics (optional — search LRCLIB, paste timed <code>.lrc</code>, or paste plain lyrics for forced alignment)</span>
+            <button type="button" id="lrclib-search-btn" class="btn-chip">Search LRCLIB</button>
+          </div>
+          <p id="lrclib-status" class="muted" style="margin:0.2rem 0" hidden></p>
+          <div id="lrclib-results" class="lrclib-results" hidden></div>
+          <textarea id="karaoke-lyrics" rows="3" placeholder="[00:12.50]Paste timed .lrc here, paste plain lyrics for alignment, or click Search LRCLIB…"></textarea>
+        </div>
       </div>
     </section>
 

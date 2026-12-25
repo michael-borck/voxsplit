@@ -232,6 +232,7 @@ class JobStore:
         lyrics_text: str | None = None,
         whisper_model: str = karaoke.DEFAULT_WHISPER_MODEL,
         language: str | None = None,
+        guide_vocal: float = 0.0,
     ) -> Job:
         """Queue Karaoke Stage packaging for an already-completed job."""
         with self._lock:
@@ -246,11 +247,12 @@ class JobStore:
             job.phase = "packaging"
             job.progress = None
             opts = {
-                "title": title or karaoke.sanitize_song_title(job.filename),
+                "title": title or karaoke.clean_media_title(job.filename),
                 "artist": artist,
                 "lyrics": lyrics_text,
                 "whisper_model": whisper_model,
                 "language": language,
+                "guide_vocal": guide_vocal,
             }
             future = self._executor.submit(self._run_karaoke_only, job_id, opts)
             self._futures[job_id] = future
@@ -363,11 +365,12 @@ class JobStore:
                             output_dir=out_dir,
                             stem_paths=stem_paths,
                             model_dir=self.model_dir,
-                            title=opts.get("title") or karaoke.sanitize_song_title(filename),
+                            title=opts.get("title") or karaoke.clean_media_title(filename),
                             artist=opts.get("artist"),
                             lyrics_text=opts.get("lyrics"),
                             whisper_model=opts.get("whisper_model") or karaoke.DEFAULT_WHISPER_MODEL,
                             language=opts.get("language"),
+                            guide_vocal=float(opts.get("guide_vocal") or 0.0),
                             progress_cb=on_progress,
                         )
                     except Exception as k_exc:
@@ -425,6 +428,7 @@ class JobStore:
                 lyrics_text=opts.get("lyrics"),
                 whisper_model=opts.get("whisper_model") or karaoke.DEFAULT_WHISPER_MODEL,
                 language=opts.get("language"),
+                guide_vocal=float(opts.get("guide_vocal") or 0.0),
                 progress_cb=on_progress,
             )
         except Exception as exc:

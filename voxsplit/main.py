@@ -64,6 +64,7 @@ class KaraokePrepRequest(BaseModel):
     lyrics: str | None = None
     whisper_model: str = karaoke.DEFAULT_WHISPER_MODEL
     language: str | None = None
+    guide_vocal: float = 0.0
 
 
 class LrcUpdateRequest(BaseModel):
@@ -134,8 +135,26 @@ def health() -> dict:
         "formats": list(engine.OUTPUT_FORMATS),
         "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
         "karaoke_transcriber": karaoke.check_transcriber(),
+        "karaoke_aligner": karaoke.check_aligner(),
+        "default_karaoke_model": karaoke.DEFAULT_KARAOKE_MODEL,
         "whisper_models": list(karaoke.WHISPER_MODELS),
     }
+
+
+@app.get("/api/karaoke/lrclib", dependencies=[Depends(_verify_request_security)])
+async def search_lrclib_endpoint(
+    q: str | None = None,
+    track: str | None = None,
+    artist: str | None = None,
+) -> list[dict]:
+    if not (q and q.strip()) and not (track and track.strip()):
+        raise HTTPException(status_code=400, detail="Provide a search query (q) or track name")
+    try:
+        return await asyncio.to_thread(
+            karaoke.search_lrclib, query=q, track_name=track, artist_name=artist
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LRCLIB lookup failed: {exc}") from exc
 
 
 @app.get("/api/models", dependencies=[Depends(_verify_request_security)])
@@ -164,6 +183,7 @@ async def create_job(
     lyrics: str | None = Form(None),
     whisper_model: str = Form(karaoke.DEFAULT_WHISPER_MODEL),
     language: str | None = Form(None),
+    guide_vocal: float = Form(0.0),
 ) -> dict:
     if not engine.is_known_model(model):
         raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
@@ -172,6 +192,8 @@ async def create_job(
         raise HTTPException(status_code=400, detail=f"Unsupported output format: {output_format}")
     if karaoke_mode and not karaoke.is_known_whisper_model(whisper_model):
         raise HTTPException(status_code=400, detail=f"Unknown Whisper model: {whisper_model}")
+    if not (0.0 <= guide_vocal <= 0.5):
+        raise HTTPException(status_code=400, detail="guide_vocal must be between 0.0 and 0.5")
     safe_name = _sanitize_filename(file.filename or "upload")
     suffix = Path(safe_name).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -212,6 +234,7 @@ async def create_job(
             "lyrics": lyrics,
             "whisper_model": whisper_model,
             "language": language,
+            "guide_vocal": guide_vocal,
         }
 
     job = store.create(
@@ -244,6 +267,8 @@ def delete_job(job_id: str) -> dict:
 def prep_karaoke_for_job(job_id: str, body: KaraokePrepRequest) -> dict:
     if not karaoke.is_known_whisper_model(body.whisper_model):
         raise HTTPException(status_code=400, detail=f"Unknown Whisper model: {body.whisper_model}")
+    if not (0.0 <= body.guide_vocal <= 0.5):
+        raise HTTPException(status_code=400, detail="guide_vocal must be between 0.0 and 0.5")
     try:
         job = store.submit_karaoke(
             job_id=job_id,
@@ -252,6 +277,7 @@ def prep_karaoke_for_job(job_id: str, body: KaraokePrepRequest) -> dict:
             lyrics_text=body.lyrics,
             whisper_model=body.whisper_model,
             language=body.language,
+            guide_vocal=body.guide_vocal,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
@@ -344,7 +370,7 @@ def _run_karaoke_cli(args: argparse.Namespace) -> None:
     model_dir.mkdir(parents=True, exist_ok=True)
 
     for idx, track in enumerate(tracks, start=1):
-        title = args.title or karaoke.sanitize_song_title(track.name)
+        title = args.title or karaoke.clean_media_title(track.name)
         print(f"[{idx}/{len(tracks)}] Preparing '{title}' from {track.name}...")
         with tempfile.TemporaryDirectory(prefix="voxsplit-karaoke-") as tmp:
             tmp_dir = Path(tmp)
@@ -365,6 +391,7 @@ def _run_karaoke_cli(args: argparse.Namespace) -> None:
                 lyrics_text=lyrics_text,
                 whisper_model=args.whisper_model,
                 language=args.language,
+                guide_vocal=args.guide_vocal,
             )
             dst_mp3 = out_dir / bundle["mp3"]
             dst_lrc = out_dir / bundle["lrc"]
@@ -414,6 +441,12 @@ def main(argv: list[str] | None = None) -> None:
     kar_p.add_argument("--title", default=None, help="Override song title (single-file mode)")
     kar_p.add_argument("--artist", default=None, help="Artist metadata for [ar:] LRC tag")
     kar_p.add_argument("--lyrics-file", default=None, help="Existing .lrc or plain lyrics .txt hint")
+    kar_p.add_argument(
+        "--guide-vocal",
+        type=float,
+        default=0.0,
+        help="Optional guide vocal blend (0.0 to 0.5, e.g. 0.15 for a soft melody guide)",
+    )
     kar_p.add_argument("--zip", action="store_true", help="Also write <Title>.zip alongside MP3+LRC")
     kar_p.add_argument("--keep-stems", action="store_true", help="Keep raw separated stems")
 

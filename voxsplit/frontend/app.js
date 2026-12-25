@@ -13,7 +13,11 @@ const karaokeTitleInput = document.getElementById("karaoke-title");
 const karaokeArtistInput = document.getElementById("karaoke-artist");
 const whisperModelSelect = document.getElementById("whisper-model");
 const karaokeLangInput = document.getElementById("karaoke-lang");
+const karaokeGuideSelect = document.getElementById("karaoke-guide");
 const karaokeLyricsInput = document.getElementById("karaoke-lyrics");
+const lrclibSearchBtn = document.getElementById("lrclib-search-btn");
+const lrclibStatus = document.getElementById("lrclib-status");
+const lrclibResults = document.getElementById("lrclib-results");
 const jobList = document.getElementById("job-list");
 const statusBar = document.getElementById("status-bar");
 const warningBanner = document.getElementById("warning-banner");
@@ -27,6 +31,8 @@ let modelsLoaded = false;
 let uploading = false;
 let maxUploadBytes = 500 * 1024 * 1024;
 let karaokeTranscriber = null;
+let karaokeAligner = null;
+let defaultKaraokeModel = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt";
 let dragDepth = 0;
 const pollers = new Map();
 
@@ -65,7 +71,15 @@ function fileExtension(name) {
 }
 
 function defaultSongTitle(filename) {
-  return String(filename || "").replace(/\.(?:wav|mp3|flac|ogg|opus|m4a|aac|wma|webm|mp4|mkv|mov)$/i, "").trim();
+  return String(filename || "")
+    .replace(/\.(?:wav|mp3|flac|ogg|opus|m4a|aac|wma|webm|mp4|mkv|mov)$/i, "")
+    .replace(/\s*\[[A-Za-z0-9_-]{8,15}\]\s*$/, "")
+    .replace(
+      /\s*[(\[](?:official\s+(?:music\s+)?(?:video|audio|lyric\s+video|visualizer)|lyric\s+video|lyrics|audio|hd|4k|hq|remastered(?:\s+\d{4})?)[)\]]\s*/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function selectFile(file) {
@@ -111,9 +125,94 @@ function selectFile(file) {
 
 karaokeToggle.addEventListener("change", () => {
   karaokeOptions.hidden = !karaokeToggle.checked;
-  if (karaokeToggle.checked && formatSelect.value !== "MP3") {
-    formatSelect.value = "MP3";
+  if (karaokeToggle.checked) {
+    if (formatSelect.value !== "MP3") formatSelect.value = "MP3";
+    // Auto-switch to the SOTA karaoke model (removes lead vocal while keeping harmonies/melody).
+    if (modelSelect.value && !modelSelect.value.toLowerCase().includes("kara")) {
+      const hasDefault = Array.from(modelSelect.options).some((o) => o.value === defaultKaraokeModel);
+      if (hasDefault) modelSelect.value = defaultKaraokeModel;
+    }
   }
+});
+
+async function runLrclibSearch({ query, resultsEl, lyricsEl, titleEl, artistEl, statusEl }) {
+  const q = (query || "").trim();
+  if (!q) {
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.textContent = "Enter a song title (or select a file) before searching LRCLIB.";
+    }
+    return;
+  }
+  resultsEl.hidden = false;
+  resultsEl.innerHTML = '<p class="muted" style="margin:0.25rem 0">Searching lrclib.net…</p>';
+  try {
+    const res = await fetch(`/api/karaoke/lrclib?q=${encodeURIComponent(q)}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const items = await res.json();
+    if (!items.length) {
+      resultsEl.innerHTML = '<p class="muted" style="margin:0.25rem 0">No matches found on LRCLIB — try simplifying the title.</p>';
+      return;
+    }
+    resultsEl.innerHTML = "";
+    for (const item of items.slice(0, 6)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "lrclib-item";
+      const dur = item.duration ? ` · ${formatDuration(item.duration)}` : "";
+      const badge = item.has_synced
+        ? '<span class="pill accel-mps">Synced .lrc</span>'
+        : '<span class="pill">Plain lyrics</span>';
+      btn.innerHTML = `
+        <span class="lrclib-item-text">
+          <strong>${escapeHtml(item.track_name)}</strong>
+          <span class="muted">${escapeHtml(item.artist_name)}${escapeHtml(dur)}</span>
+        </span>
+        ${badge}
+      `;
+      btn.addEventListener("click", () => {
+        if (item.has_synced && item.synced_lyrics) {
+          lyricsEl.value = item.synced_lyrics;
+          if (statusEl) {
+            statusEl.hidden = false;
+            statusEl.textContent =
+              "Loaded synced .lrc (tip: if your video has a long intro, use Shift all in Edit Lyrics).";
+          }
+        } else if (item.plain_lyrics) {
+          lyricsEl.value = item.plain_lyrics;
+          if (statusEl) {
+            statusEl.hidden = false;
+            statusEl.textContent = karaokeAligner
+              ? `Loaded plain lyrics — ${karaokeAligner} will forced-align them to the vocals.`
+              : "Loaded plain lyrics to guide Whisper transcription.";
+          }
+        }
+        if (titleEl && !titleEl.value.trim() && item.track_name) titleEl.value = item.track_name;
+        if (artistEl && !artistEl.value.trim() && item.artist_name) artistEl.value = item.artist_name;
+        resultsEl.hidden = true;
+      });
+      resultsEl.appendChild(btn);
+    }
+  } catch (err) {
+    resultsEl.innerHTML = `<p class="job-error" style="margin:0.25rem 0">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+lrclibSearchBtn.addEventListener("click", () => {
+  const titleVal = karaokeTitleInput.value.trim() || (selectedFile ? defaultSongTitle(selectedFile.name) : "");
+  const artistVal = karaokeArtistInput.value.trim();
+  const q = [artistVal, titleVal].filter(Boolean).join(" ");
+  runLrclibSearch({
+    query: q,
+    resultsEl: lrclibResults,
+    lyricsEl: karaokeLyricsInput,
+    titleEl: karaokeTitleInput,
+    artistEl: karaokeArtistInput,
+    statusEl: lrclibStatus,
+  });
 });
 
 async function loadHealth() {
@@ -136,10 +235,14 @@ async function loadHealth() {
       if (info.formats.includes(current)) formatSelect.value = current;
     }
     karaokeTranscriber = info.karaoke_transcriber || null;
+    karaokeAligner = info.karaoke_aligner || null;
+    if (info.default_karaoke_model) {
+      defaultKaraokeModel = info.default_karaoke_model;
+    }
     if (!karaokeTranscriber) {
       karaokeHint.innerHTML =
-        "Auto-transcription needs <code>pip install 'voxsplit[karaoke]'</code> (faster-whisper). " +
-        "Without it, you can still paste timed <code>.lrc</code> lyrics below to bundle a Karaoke Stage pack.";
+        "Auto-transcription needs <code>pip install 'voxsplit[karaoke]'</code> (faster-whisper + stable-ts). " +
+        "Without it, use <strong>Search LRCLIB</strong> or paste timed <code>.lrc</code> lyrics below.";
       karaokeHint.hidden = false;
     } else {
       karaokeHint.hidden = true;
@@ -155,7 +258,9 @@ async function loadHealth() {
     if (karaokeTranscriber) {
       const kPill = document.createElement("span");
       kPill.className = "pill accel-mps";
-      kPill.textContent = `Lyrics AI: ${karaokeTranscriber}`;
+      kPill.textContent = karaokeAligner
+        ? `Lyrics AI: ${karaokeTranscriber} + ${karaokeAligner}`
+        : `Lyrics AI: ${karaokeTranscriber}`;
       statusBar.appendChild(kPill);
     }
 
@@ -258,6 +363,7 @@ splitBtn.addEventListener("click", async () => {
       if (karaokeArtistInput.value.trim()) form.append("artist", karaokeArtistInput.value.trim());
       if (karaokeLyricsInput.value.trim()) form.append("lyrics", karaokeLyricsInput.value.trim());
       form.append("whisper_model", whisperModelSelect.value);
+      form.append("guide_vocal", karaokeGuideSelect.value);
       if (karaokeLangInput.value.trim()) form.append("language", karaokeLangInput.value.trim());
     }
     const res = await fetch("/api/jobs", { method: "POST", body: form });
@@ -275,6 +381,8 @@ splitBtn.addEventListener("click", async () => {
     karaokeTitleInput.placeholder = "Auto from filename";
     karaokeArtistInput.value = "";
     karaokeLyricsInput.value = "";
+    lrclibResults.hidden = true;
+    lrclibStatus.hidden = true;
   } catch (err) {
     showUploadError(err.message || "Upload failed");
   } finally {
@@ -361,6 +469,7 @@ const PHASE_LABELS = {
   separating: "Separating stems…",
   writing: "Finalizing stems…",
   transcribing: "Transcribing vocals to word-timed .lrc…",
+  aligning: "Forced-aligning lyrics to vocals (stable-ts)…",
   packaging: "Building Karaoke Stage pack (.mp3 + .lrc)…",
 };
 
@@ -375,21 +484,26 @@ function buildKaraokePanel(card, job) {
     const mp3Url = `${base}/${encodeURIComponent(kf.mp3)}`;
     const lrcUrl = `${base}/${encodeURIComponent(kf.lrc)}`;
     const sourceBadge = kf.lrc_source ? `<span class="pill">${escapeHtml(kf.lrc_source)}</span>` : "";
+    const guideBadge = kf.guide_vocal > 0
+      ? `<span class="pill">guide ${Math.round(kf.guide_vocal * 100)}%</span>`
+      : "";
 
     panel.innerHTML = `
       <div class="karaoke-panel-head">
         <div class="karaoke-panel-title">
           <strong>Karaoke Stage Pack</strong>
           <span class="muted">${escapeHtml(kf.title)}${kf.artist ? ` — ${escapeHtml(kf.artist)}` : ""}</span>
-          ${sourceBadge}
+          ${sourceBadge}${guideBadge}
         </div>
         <div class="karaoke-panel-links">
           <a class="btn-chip primary" href="${zipUrl}" download>Download ZIP</a>
           <a class="btn-chip" href="${mp3Url}" download>.mp3</a>
           <a class="btn-chip" href="${lrcUrl}" download>.lrc</a>
           <button type="button" class="btn-chip edit-lrc-btn">Edit Lyrics</button>
+          <button type="button" class="btn-chip reprep-karaoke-btn">Re-prep</button>
         </div>
       </div>
+      <div class="post-karaoke-form reprep-form" hidden></div>
       <div class="lrc-editor" hidden>
         <div class="lrc-player-bar">
           <div class="lrc-track-tabs">
@@ -796,6 +910,13 @@ function buildKaraokePanel(card, job) {
         saveBtn.disabled = false;
       }
     });
+
+    const reprepBtn = panel.querySelector(".reprep-karaoke-btn");
+    const reprepForm = panel.querySelector(".reprep-form");
+    mountPostKaraokeForm(reprepForm, card, job, kf.title, kf.artist || "");
+    reprepBtn.addEventListener("click", () => {
+      reprepForm.hidden = !reprepForm.hidden;
+    });
   } else {
     const errHtml = job.karaoke_error
       ? `<p class="job-error karaoke-err">${escapeHtml(job.karaoke_error)}</p>`
@@ -806,84 +927,121 @@ function buildKaraokePanel(card, job) {
         <span class="muted">Want a matched <code>.mp3</code> + <code>.lrc</code> pair for Karaoke Stage?</span>
         <button type="button" class="btn-chip prep-karaoke-btn">Prep Karaoke Pack</button>
       </div>
-      <div class="post-karaoke-form" hidden>
-        <div class="karaoke-grid">
-          <label>
-            <span>Song title</span>
-            <input type="text" class="pk-title" value="${escapeHtml(defaultSongTitle(job.filename))}" />
-          </label>
-          <label>
-            <span>Artist (optional)</span>
-            <input type="text" class="pk-artist" placeholder="For [ar:] tag" />
-          </label>
-          <label>
-            <span>Whisper model</span>
-            <select class="pk-whisper">
-              <option value="tiny">tiny</option>
-              <option value="base">base</option>
-              <option value="small" selected>small</option>
-              <option value="medium">medium</option>
-              <option value="large-v3">large-v3</option>
-            </select>
-          </label>
-          <label>
-            <span>Language (optional)</span>
-            <input type="text" class="pk-lang" placeholder="auto" maxlength="10" />
-          </label>
-        </div>
-        <label class="lyrics-field">
-          <span>Optional timed <code>.lrc</code> or plain lyrics hint</span>
-          <textarea class="pk-lyrics" rows="3" placeholder="[00:12.50]Paste timed .lrc or plain lyrics…"></textarea>
-        </label>
-        <div class="lrc-editor-actions">
-          <span class="pk-status muted"></span>
-          <button type="button" class="primary pk-submit-btn">Build Karaoke Pack</button>
-        </div>
-      </div>
+      <div class="post-karaoke-form" hidden></div>
     `;
 
     const toggleBtn = panel.querySelector(".prep-karaoke-btn");
     const formEl = panel.querySelector(".post-karaoke-form");
-    const submitBtn = panel.querySelector(".pk-submit-btn");
-    const statusEl = panel.querySelector(".pk-status");
+    mountPostKaraokeForm(formEl, card, job, defaultSongTitle(job.filename), "");
 
     toggleBtn.addEventListener("click", () => {
       formEl.hidden = !formEl.hidden;
     });
-
-    submitBtn.addEventListener("click", async () => {
-      submitBtn.disabled = true;
-      statusEl.textContent = "Queuing karaoke prep…";
-      try {
-        const payload = {
-          title: panel.querySelector(".pk-title").value.trim() || null,
-          artist: panel.querySelector(".pk-artist").value.trim() || null,
-          whisper_model: panel.querySelector(".pk-whisper").value,
-          language: panel.querySelector(".pk-lang").value.trim() || null,
-          lyrics: panel.querySelector(".pk-lyrics").value.trim() || null,
-        };
-        const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/karaoke`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({ detail: res.statusText }));
-          throw new Error(err.detail || "Karaoke prep failed");
-        }
-        const updated = await res.json();
-        const body = card.querySelector(".job-body");
-        body.dataset.state = "";
-        renderJobBody(card, updated);
-        pollJob(job.id);
-      } catch (err) {
-        statusEl.textContent = `Error: ${err.message}`;
-        submitBtn.disabled = false;
-      }
-    });
   }
 
   return panel;
+}
+
+function mountPostKaraokeForm(formEl, card, job, initialTitle, initialArtist) {
+  formEl.innerHTML = `
+    <div class="karaoke-grid">
+      <label>
+        <span>Song title</span>
+        <input type="text" class="pk-title" value="${escapeHtml(initialTitle)}" />
+      </label>
+      <label>
+        <span>Artist (optional)</span>
+        <input type="text" class="pk-artist" value="${escapeHtml(initialArtist)}" placeholder="For [ar:] tag" />
+      </label>
+      <label>
+        <span>Whisper model</span>
+        <select class="pk-whisper">
+          <option value="tiny">tiny</option>
+          <option value="base">base</option>
+          <option value="small" selected>small</option>
+          <option value="medium">medium</option>
+          <option value="large-v3">large-v3</option>
+        </select>
+      </label>
+      <label>
+        <span>Language (optional)</span>
+        <input type="text" class="pk-lang" placeholder="auto" maxlength="10" />
+      </label>
+      <label>
+        <span>Guide vocal blend</span>
+        <select class="pk-guide">
+          <option value="0" selected>None (0% — pure backing)</option>
+          <option value="0.12">Subtle (12% — soft guide)</option>
+          <option value="0.2">Medium (20% — clear guide)</option>
+          <option value="0.3">Strong (30% — practice)</option>
+        </select>
+      </label>
+    </div>
+    <div class="lyrics-field">
+      <div class="lyrics-label-row">
+        <span>Optional synced <code>.lrc</code> or plain lyrics (auto-aligned with stable-ts)</span>
+        <button type="button" class="btn-chip pk-lrclib-btn">Search LRCLIB</button>
+      </div>
+      <div class="lrclib-results pk-lrclib-results" hidden></div>
+      <textarea class="pk-lyrics" rows="3" placeholder="[00:12.50]Paste timed .lrc, plain lyrics, or click Search LRCLIB…"></textarea>
+    </div>
+    <div class="lrc-editor-actions">
+      <span class="pk-status muted"></span>
+      <button type="button" class="primary pk-submit-btn">Build Karaoke Pack</button>
+    </div>
+  `;
+
+  const titleEl = formEl.querySelector(".pk-title");
+  const artistEl = formEl.querySelector(".pk-artist");
+  const lyricsEl = formEl.querySelector(".pk-lyrics");
+  const statusEl = formEl.querySelector(".pk-status");
+  const lrclibBtn = formEl.querySelector(".pk-lrclib-btn");
+  const lrclibResEl = formEl.querySelector(".pk-lrclib-results");
+  const submitBtn = formEl.querySelector(".pk-submit-btn");
+
+  lrclibBtn.addEventListener("click", () => {
+    const q = [artistEl.value.trim(), titleEl.value.trim()].filter(Boolean).join(" ");
+    runLrclibSearch({
+      query: q,
+      resultsEl: lrclibResEl,
+      lyricsEl,
+      titleEl,
+      artistEl,
+      statusEl,
+    });
+  });
+
+  submitBtn.addEventListener("click", async () => {
+    submitBtn.disabled = true;
+    statusEl.textContent = "Queuing karaoke prep…";
+    try {
+      const payload = {
+        title: titleEl.value.trim() || null,
+        artist: artistEl.value.trim() || null,
+        whisper_model: formEl.querySelector(".pk-whisper").value,
+        language: formEl.querySelector(".pk-lang").value.trim() || null,
+        guide_vocal: parseFloat(formEl.querySelector(".pk-guide").value) || 0,
+        lyrics: lyricsEl.value.trim() || null,
+      };
+      const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/karaoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(err.detail || "Karaoke prep failed");
+      }
+      const updated = await res.json();
+      const body = card.querySelector(".job-body");
+      body.dataset.state = "";
+      renderJobBody(card, updated);
+      pollJob(job.id);
+    } catch (err) {
+      statusEl.textContent = `Error: ${err.message}`;
+      submitBtn.disabled = false;
+    }
+  });
 }
 
 function renderJobBody(card, job) {

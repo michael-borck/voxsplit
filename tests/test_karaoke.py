@@ -22,6 +22,49 @@ def test_sanitize_song_title_preserves_internal_dots():
     assert karaoke.sanitize_song_title("clip.opus") == "clip"
     assert karaoke.sanitize_song_title("C:\\music\\01 - Song?.flac") == "01 - Song"
     assert karaoke.sanitize_song_title("...") == "Karaoke Track"
+    assert (
+        karaoke.clean_media_title(
+            "Mariah Carey - All I Want For Christmas Is You (Official Video) [yXQViqx6GMY].webm"
+        )
+        == "Mariah Carey - All I Want For Christmas Is You"
+    )
+
+
+def test_split_segments_on_pauses_and_filter_hallucinations():
+    segments = [
+        TimedSegment(
+            start=1.0,
+            end=20.0,
+            text="First line then huge gap second line",
+            words=[
+                TimedWord(1.0, "First", end=1.4),
+                TimedWord(1.5, "line", end=2.0),
+                # 5-second pause inside a single Whisper segment -> must split into a new line!
+                TimedWord(7.0, "Second", end=7.4),
+                TimedWord(7.5, "line", end=8.0),
+            ],
+        ),
+        TimedSegment(start=9.0, end=9.5, text="2.", words=[TimedWord(9.0, "2.", end=9.4)]),
+        TimedSegment(
+            start=10.0,
+            end=11.0,
+            text="Thank you for watching.",
+            words=[
+                TimedWord(10.0, "Thank", end=10.2),
+                TimedWord(10.2, "you", end=10.4),
+                TimedWord(10.4, "for", end=10.6),
+                TimedWord(10.6, "watching.", end=11.0),
+            ],
+        ),
+    ]
+    split = karaoke.split_segments_into_karaoke_lines(segments)
+    assert [s.text for s in split] == ["First line", "Second line"]
+    lrc = karaoke.build_enhanced_lrc(segments, title="Clean")
+    assert "[00:01.00]<00:01.00>First <00:01.50>line" in lrc
+    assert "[00:02.50]" in lrc  # instrumental break inserted between 2.0 and 7.0
+    assert "[00:07.00]<00:07.00>Second <00:07.50>line" in lrc
+    assert ">2." not in lrc
+    assert "Thank you" not in lrc
 
 
 def test_build_enhanced_lrc_word_timings_and_breaks():
@@ -163,6 +206,8 @@ def test_build_karaoke_bundle_with_mocked_whisper(tmp_path, monkeypatch):
         )
         assert meta["lrc_source"] == "whisper:tiny"
         assert captured["kwargs"]["word_timestamps"] is True
+        assert captured["kwargs"]["vad_filter"] is False
+        assert captured["kwargs"]["condition_on_previous_text"] is False
         assert captured["kwargs"]["initial_prompt"] == "La la la hint lyrics"
         assert captured["kwargs"]["language"] == "en"
         lrc_text = (out_dir / meta["lrc"]).read_text(encoding="utf-8")
@@ -170,6 +215,104 @@ def test_build_karaoke_bundle_with_mocked_whisper(tmp_path, monkeypatch):
         assert any(ph == "transcribing" for ph, _ in events)
     finally:
         karaoke._clear_whisper_cache()
+
+
+def test_build_karaoke_bundle_uses_stable_ts_forced_alignment_for_plain_lyrics(tmp_path, monkeypatch):
+    aligned_calls: list[tuple[str, str]] = []
+
+    class FakeAligner:
+        def align(self, audio_path, text, language="en"):
+            aligned_calls.append((text, language))
+            return SimpleNamespace(
+                segments=[
+                    SimpleNamespace(
+                        start=4.0,
+                        end=6.0,
+                        text="All I want",
+                        words=[
+                            SimpleNamespace(start=4.0, end=4.5, word="All"),
+                            SimpleNamespace(start=4.6, end=4.9, word="I"),
+                            SimpleNamespace(start=5.0, end=5.8, word="want"),
+                        ],
+                    )
+                ]
+            )
+
+    fake_sw = types.ModuleType("stable_whisper")
+    fake_sw.load_faster_whisper = lambda *args, **kwargs: FakeAligner()
+    monkeypatch.setitem(sys.modules, "stable_whisper", fake_sw)
+    monkeypatch.setattr(karaoke, "check_aligner", lambda: "stable-ts")
+    karaoke._clear_whisper_cache()
+
+    try:
+        out_dir = tmp_path / "job"
+        out_dir.mkdir()
+        voc = out_dir / "abc_(Vocals)_model.mp3"
+        inst = out_dir / "abc_(Instrumental)_model.mp3"
+        voc.write_bytes(b"ID3-v")
+        inst.write_bytes(b"ID3-i")
+
+        meta = karaoke.build_karaoke_bundle(
+            output_dir=out_dir,
+            stem_paths=[voc, inst],
+            model_dir=tmp_path / "models",
+            title="Aligned Song",
+            lyrics_text="All I want",
+            whisper_model="small",
+            language="en",
+        )
+        assert meta["lrc_source"] == "aligned:small"
+        assert aligned_calls == [("All I want", "en")]
+        lrc_text = (out_dir / meta["lrc"]).read_text(encoding="utf-8")
+        assert "[00:04.00]<00:04.00>All <00:04.60>I <00:05.00>want" in lrc_text
+    finally:
+        karaoke._clear_whisper_cache()
+
+
+def test_guide_vocal_blend_invokes_ffmpeg_mix(tmp_path, monkeypatch):
+    ffmpeg_calls: list[list[str]] = []
+
+    def fake_ffmpeg(args):
+        ffmpeg_calls.append(args)
+        Path(args[-1]).write_bytes(b"ID3-mixed")
+
+    monkeypatch.setattr(karaoke, "_run_ffmpeg", fake_ffmpeg)
+    voc = tmp_path / "a_(Vocals)_m.mp3"
+    inst = tmp_path / "a_(Instrumental)_m.mp3"
+    voc.write_bytes(b"v")
+    inst.write_bytes(b"i")
+    dst = tmp_path / "Song.mp3"
+
+    karaoke.ensure_karaoke_mp3(inst, [], dst, vocals=voc, guide_vocal=0.15)
+    assert dst.read_bytes() == b"ID3-mixed"
+    assert len(ffmpeg_calls) == 1
+    cmd = " ".join(ffmpeg_calls[0])
+    assert "volume=0.150" in cmd
+    assert "alimiter" in cmd
+
+
+def test_api_lrclib_search(karaoke_client, monkeypatch):
+    def fake_search(query=None, track_name=None, artist_name=None):
+        return [
+            {
+                "id": 1,
+                "track_name": "All I Want for Christmas Is You",
+                "artist_name": "Mariah Carey",
+                "album_name": "Merry Christmas",
+                "duration": 241,
+                "has_synced": True,
+                "synced_lyrics": "[00:06.00]I don't want a lot for Christmas",
+                "plain_lyrics": "I don't want a lot for Christmas",
+            }
+        ]
+
+    monkeypatch.setattr(karaoke, "search_lrclib", fake_search)
+    assert karaoke_client.get("/api/karaoke/lrclib").status_code == 400
+    resp = karaoke_client.get("/api/karaoke/lrclib?q=Mariah+Carey")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["has_synced"] is True
 
 
 def test_missing_faster_whisper_gives_clear_error(tmp_path, monkeypatch):

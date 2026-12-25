@@ -3,17 +3,20 @@
 Produces matched ``<Title>.mp3`` + ``<Title>.lrc`` pairs ready for direct import
 into Karaoke Stage (single upload or Add Song -> Select Folder).
 
-All heavy speech-recognition dependencies (``faster-whisper``) are imported
-lazily so base installs and CI remain lightweight.
+All heavy speech-recognition dependencies (``faster-whisper``, ``stable-ts``)
+are imported lazily so base installs and CI remain lightweight.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import re
 import shutil
 import subprocess
+import urllib.parse
+import urllib.request
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -27,17 +30,38 @@ DEFAULT_KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckp
 
 _LRC_TIMESTAMP_RE = re.compile(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]")
 _AUDIO_EXT_RE = re.compile(r"\.(?:wav|mp3|flac|ogg|opus|m4a|aac|wma|webm|mp4|mkv|mov)$", re.IGNORECASE)
-_BREAK_THRESHOLD_SECONDS = 4.0
+_YT_ID_RE = re.compile(r"\s*\[[A-Za-z0-9_-]{8,15}\]\s*$")
+_NOISE_TAG_RE = re.compile(
+    r"\s*[\(\[]"
+    r"(?:official\s+(?:music\s+)?(?:video|audio|lyric\s+video|visualizer)"
+    r"|lyric\s+video|lyrics|audio|hd|4k|hq|remastered(?:\s+\d{4})?)"
+    r"[\)\]]\s*",
+    re.IGNORECASE,
+)
 
-# Single-slot Whisper model cache (safe under JobStore's single-worker executor).
+_BREAK_THRESHOLD_SECONDS = 4.0
+_LINE_PAUSE_SECONDS = 0.85
+_MAX_WORDS_PER_LINE = 10
+_MAX_CHARS_PER_LINE = 54
+
+_HALLUCINATION_LINE_RE = re.compile(
+    r"^(?:\d+\.?|thank you(?:\s+for\s+watching)?\.?|thanks\s+for\s+watching\.?|"
+    r"subscribe\.?|like\s+and\s+subscribe\.?|mbc\.?|subtitles\s+by.*)$",
+    re.IGNORECASE,
+)
+
+# Single-slot Whisper model caches (safe under JobStore's single-worker executor).
 _cached_whisper_key: tuple[str, str, str] | None = None
 _cached_whisper_model: object | None = None
+_cached_aligner_key: tuple[str, str, str] | None = None
+_cached_aligner_model: object | None = None
 
 
 @dataclass
 class TimedWord:
     start: float
     text: str
+    end: float | None = None
 
 
 @dataclass
@@ -55,6 +79,13 @@ def check_transcriber() -> str | None:
     return None
 
 
+def check_aligner() -> str | None:
+    """Return the available forced-alignment engine name, or None."""
+    if importlib.util.find_spec("stable_whisper") is not None:
+        return "stable-ts"
+    return None
+
+
 def is_known_whisper_model(name: str) -> bool:
     return name in WHISPER_MODELS
 
@@ -66,6 +97,15 @@ def sanitize_song_title(raw: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", " ", name)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     return cleaned or "Karaoke Track"
+
+
+def clean_media_title(raw: str) -> str:
+    """Strip YouTube IDs and tags like '(Official Video)' for search / default titles."""
+    name = sanitize_song_title(raw)
+    name = _YT_ID_RE.sub("", name)
+    name = _NOISE_TAG_RE.sub(" ", name)
+    name = re.sub(r"\s+", " ", name).strip(" -.")
+    return name or sanitize_song_title(raw)
 
 
 def format_lrc_timestamp(seconds: float) -> str:
@@ -92,11 +132,74 @@ def has_timed_lrc_lines(text: str) -> bool:
     return False
 
 
+def _is_hallucination_line(text: str) -> bool:
+    return bool(_HALLUCINATION_LINE_RE.match(text.strip()))
+
+
+def split_segments_into_karaoke_lines(
+    segments: list[TimedSegment],
+    pause_seconds: float = _LINE_PAUSE_SECONDS,
+    max_words: int = _MAX_WORDS_PER_LINE,
+    max_chars: int = _MAX_CHARS_PER_LINE,
+) -> list[TimedSegment]:
+    """Break long Whisper segments into singable karaoke lines on pauses & line length."""
+    result: list[TimedSegment] = []
+
+    for seg in segments:
+        words = [w for w in (seg.words or []) if w.text.strip()]
+        if not words:
+            text = seg.text.strip()
+            if text and not _is_hallucination_line(text):
+                result.append(TimedSegment(start=seg.start, end=seg.end, text=text, words=None))
+            continue
+
+        buf: list[TimedWord] = []
+        buf_chars = 0
+
+        def flush(seg_end: float | None = None) -> None:
+            nonlocal buf, buf_chars
+            if not buf:
+                return
+            joined = " ".join(w.text.strip() for w in buf)
+            if not _is_hallucination_line(joined):
+                line_start = buf[0].start
+                last = buf[-1]
+                if last.end is not None:
+                    line_end = last.end
+                elif seg_end is not None:
+                    line_end = max(seg_end, line_start)
+                else:
+                    line_end = max(last.start + 0.3, line_start)
+                result.append(TimedSegment(start=line_start, end=line_end, text=joined, words=list(buf)))
+            buf = []
+            buf_chars = 0
+
+        for word in words:
+            token = word.text.strip()
+            if buf:
+                prev = buf[-1]
+                if prev.end is not None:
+                    is_pause = (word.start - prev.end) >= pause_seconds
+                else:
+                    is_pause = (word.start - prev.start) >= max(1.6, pause_seconds * 2.0)
+                prev_punct = prev.text.strip().endswith((".", "?", "!"))
+                would_overflow = len(buf) >= max_words or (buf_chars + len(token) + 1) > max_chars
+                if is_pause or would_overflow or (prev_punct and len(buf) >= 3):
+                    flush()
+            buf.append(TimedWord(start=word.start, end=word.end, text=token))
+            buf_chars += len(token) + (1 if len(buf) > 1 else 0)
+
+        flush(seg_end=seg.end)
+
+    return result
+
+
 def build_enhanced_lrc(
     segments: list[TimedSegment],
     title: str | None = None,
     artist: str | None = None,
     break_threshold: float = _BREAK_THRESHOLD_SECONDS,
+    split_lines: bool = True,
 ) -> str:
     """Build Enhanced LRC compatible with Karaoke Stage's LrcRenderer.
 
@@ -112,8 +215,10 @@ def build_enhanced_lrc(
     if lines:
         lines.append("")
 
+    processed = split_segments_into_karaoke_lines(segments) if split_lines else segments
+
     prev_end: float | None = None
-    for seg in segments:
+    for seg in processed:
         words = [w for w in (seg.words or []) if w.text.strip()]
         text = seg.text.strip()
         if not words and not text:
@@ -159,6 +264,62 @@ def normalize_user_lrc(lrc_text: str, title: str | None = None, artist: str | No
     return cleaned + "\n"
 
 
+def search_lrclib(
+    query: str | None = None,
+    track_name: str | None = None,
+    artist_name: str | None = None,
+    timeout: float = 8.0,
+) -> list[dict]:
+    """Query lrclib.net for community-synced (.lrc) and plain lyrics."""
+    params: dict[str, str] = {}
+    if track_name and track_name.strip():
+        params["track_name"] = track_name.strip()
+        if artist_name and artist_name.strip():
+            params["artist_name"] = artist_name.strip()
+    elif query and query.strip():
+        params["q"] = clean_media_title(query)
+    else:
+        return []
+
+    url = "https://lrclib.net/api/search?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "VoxSplit/0.2 (https://github.com/michael-borck/voxsplit)",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+
+    if not isinstance(raw, list):
+        return []
+
+    results: list[dict] = []
+    for item in raw[:12]:
+        if not isinstance(item, dict):
+            continue
+        synced = (item.get("syncedLyrics") or "").strip()
+        plain = (item.get("plainLyrics") or "").strip()
+        if not synced and not plain:
+            continue
+        results.append(
+            {
+                "id": item.get("id"),
+                "track_name": item.get("trackName") or item.get("name") or "",
+                "artist_name": item.get("artistName") or "",
+                "album_name": item.get("albumName") or "",
+                "duration": item.get("duration"),
+                "has_synced": bool(synced and has_timed_lrc_lines(synced)),
+                "synced_lyrics": synced or None,
+                "plain_lyrics": plain or None,
+            }
+        )
+    # Prefer synced results first.
+    results.sort(key=lambda r: (not r["has_synced"],))
+    return results
+
+
 def _stem_tag(path: Path) -> str:
     """Extract normalized stem tag from an audio-separator filename."""
     m = re.search(r"_\(([^)]+)\)(?:_|\.)", path.name)
@@ -169,12 +330,7 @@ def _stem_tag(path: Path) -> str:
 
 
 def classify_stems(stem_paths: list[Path]) -> tuple[Path | None, Path | None, list[Path]]:
-    """Return ``(vocals, instrumental, backing_stems)`` from separation outputs.
-
-    For 2-stem models ``instrumental`` is the single accompaniment file.
-    For 4-stem models (e.g. Demucs) ``instrumental`` is None and ``backing_stems``
-    contains drums/bass/other so they can be mixed into an instrumental MP3.
-    """
+    """Return ``(vocals, instrumental, backing_stems)`` from separation outputs."""
     vocals: Path | None = None
     instrumental: Path | None = None
     backing: list[Path] = []
@@ -188,7 +344,6 @@ def classify_stems(stem_paths: list[Path]) -> tuple[Path | None, Path | None, li
         elif tag in {"drums", "bass", "other", "guitar", "piano", "backing vocals"}:
             backing.append(path)
 
-    # Fallback for 2-stem models with unusual labels (e.g. Noise / No Noise)
     if vocals is None and instrumental is None and len(stem_paths) == 2:
         vocals, instrumental = stem_paths[0], stem_paths[1]
     elif vocals is not None and instrumental is None and not backing:
@@ -218,30 +373,59 @@ def ensure_karaoke_mp3(
     instrumental: Path | None,
     backing_stems: list[Path],
     dst_mp3: Path,
+    vocals: Path | None = None,
+    guide_vocal: float = 0.0,
     bitrate: str = "192k",
 ) -> Path:
-    """Create the ``<Title>.mp3`` backing track required by Karaoke Stage."""
+    """Create the ``<Title>.mp3`` backing track required by Karaoke Stage.
+
+    When ``guide_vocal > 0`` (e.g. ``0.15``) and a ``vocals`` stem is available,
+    blends a subtle guide vocal back into the backing track so melody-heavy or
+    a cappella tracks remain easy to sing along to.
+    """
     dst_mp3.parent.mkdir(parents=True, exist_ok=True)
+    guide = max(0.0, min(0.5, float(guide_vocal or 0.0)))
 
-    if instrumental is not None:
-        if instrumental.suffix.lower() == ".mp3":
-            if instrumental.resolve() != dst_mp3.resolve():
-                shutil.copy2(instrumental, dst_mp3)
-            return dst_mp3
-        _run_ffmpeg(["-i", str(instrumental), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
-        return dst_mp3
-
-    if not backing_stems:
+    base_stems = [instrumental] if instrumental is not None else list(backing_stems)
+    if not base_stems:
         raise ValueError("No instrumental or backing stems available to create karaoke MP3")
 
-    if len(backing_stems) == 1:
-        return ensure_karaoke_mp3(backing_stems[0], [], dst_mp3, bitrate=bitrate)
+    # Fast path: single instrumental MP3 with no guide vocal blend.
+    if len(base_stems) == 1 and guide <= 0.0:
+        src = base_stems[0]
+        if src.suffix.lower() == ".mp3":
+            if src.resolve() != dst_mp3.resolve():
+                shutil.copy2(src, dst_mp3)
+            return dst_mp3
+        _run_ffmpeg(["-i", str(src), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
+        return dst_mp3
 
-    # Mix multiple non-vocal stems (e.g. Demucs drums + bass + other) into a single MP3.
+    # Mix backing stems (+ optional subtle guide vocal) without halving loudness.
     inputs: list[str] = []
-    for stem in backing_stems:
+    filter_parts: list[str] = []
+    mix_labels: list[str] = []
+
+    for idx, stem in enumerate(base_stems):
         inputs.extend(["-i", str(stem)])
-    filter_complex = f"amix=inputs={len(backing_stems)}:duration=longest:normalize=0"
+        label = f"b{idx}"
+        filter_parts.append(f"[{idx}:a]volume=1.0[{label}]")
+        mix_labels.append(f"[{label}]")
+
+    if guide > 0.0 and vocals is not None and vocals.is_file():
+        v_idx = len(base_stems)
+        inputs.extend(["-i", str(vocals)])
+        filter_parts.append(f"[{v_idx}:a]volume={guide:.3f}[gv]")
+        mix_labels.append("[gv]")
+
+    if len(mix_labels) == 1:
+        _run_ffmpeg(["-i", str(base_stems[0]), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
+        return dst_mp3
+
+    amix = (
+        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
+        "alimiter=limit=0.98"
+    )
+    filter_complex = ";".join([*filter_parts, amix])
     _run_ffmpeg(
         [*inputs, "-filter_complex", filter_complex, "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)]
     )
@@ -249,9 +433,22 @@ def ensure_karaoke_mp3(
 
 
 def _clear_whisper_cache() -> None:
-    global _cached_whisper_key, _cached_whisper_model
+    global _cached_whisper_key, _cached_whisper_model, _cached_aligner_key, _cached_aligner_model
     _cached_whisper_key = None
     _cached_whisper_model = None
+    _cached_aligner_key = None
+    _cached_aligner_model = None
+
+
+def _whisper_device() -> tuple[str, str]:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda", "float16"
+    except Exception:
+        pass
+    return "cpu", "int8"
 
 
 def _load_whisper_model(whisper_model: str, model_dir: Path):
@@ -262,20 +459,10 @@ def _load_whisper_model(whisper_model: str, model_dir: Path):
         raise RuntimeError(
             "Auto-generating .lrc lyrics requires faster-whisper. "
             "Install it with: pip install 'voxsplit[karaoke]' "
-            "(or paste an existing timed .lrc file)."
+            "(or paste/search an existing timed .lrc file)."
         ) from exc
 
-    device = "cpu"
-    compute_type = "int8"
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            device = "cuda"
-            compute_type = "float16"
-    except Exception:
-        pass
-
+    device, compute_type = _whisper_device()
     cache_dir = model_dir / "whisper"
     cache_dir.mkdir(parents=True, exist_ok=True)
     key = (whisper_model, device, str(cache_dir.resolve()))
@@ -294,6 +481,77 @@ def _load_whisper_model(whisper_model: str, model_dir: Path):
     return model
 
 
+def _load_stable_aligner(whisper_model: str, model_dir: Path):
+    global _cached_aligner_key, _cached_aligner_model
+    import stable_whisper
+
+    device, compute_type = _whisper_device()
+    cache_dir = model_dir / "whisper"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = (whisper_model, device, str(cache_dir.resolve()))
+    if _cached_aligner_key == key and _cached_aligner_model is not None:
+        return _cached_aligner_model
+
+    logger.info("Loading stable-ts aligner (%s) on %s (%s)", whisper_model, device, compute_type)
+    model = stable_whisper.load_faster_whisper(
+        whisper_model,
+        device=device,
+        compute_type=compute_type,
+        download_root=str(cache_dir),
+    )
+    _cached_aligner_key = key
+    _cached_aligner_model = model
+    return model
+
+
+def align_lyrics_to_vocals(
+    vocals_path: Path,
+    plain_lyrics: str,
+    model_dir: Path,
+    title: str | None = None,
+    artist: str | None = None,
+    whisper_model: str = DEFAULT_WHISPER_MODEL,
+    language: str | None = None,
+    progress_cb: Callable[[str, float | None], None] | None = None,
+) -> str:
+    """Forced-align user-provided plain lyrics onto the isolated vocals stem via stable-ts."""
+    if not is_known_whisper_model(whisper_model):
+        raise ValueError(f"Unknown Whisper model: {whisper_model}")
+    if progress_cb:
+        progress_cb("aligning", None)
+
+    model = _load_stable_aligner(whisper_model, model_dir)
+    lang = (language or "").strip().lower() or "en"
+    aligned = model.align(str(vocals_path), plain_lyrics.strip(), language=lang)
+
+    segments: list[TimedSegment] = []
+    for seg in getattr(aligned, "segments", []):
+        seg_words: list[TimedWord] | None = None
+        if getattr(seg, "words", None):
+            seg_words = [
+                TimedWord(
+                    start=float(w.start),
+                    end=float(w.end) if getattr(w, "end", None) is not None else None,
+                    text=str(w.word),
+                )
+                for w in seg.words
+                if str(getattr(w, "word", "")).strip()
+            ]
+        segments.append(
+            TimedSegment(
+                start=float(seg.start),
+                end=float(seg.end),
+                text=str(seg.text or "").strip(),
+                words=seg_words,
+            )
+        )
+
+    lrc = build_enhanced_lrc(segments, title=title, artist=artist, split_lines=True)
+    if not has_timed_lrc_lines(lrc):
+        raise RuntimeError("Forced alignment could not match the lyrics to the vocals audio.")
+    return lrc
+
+
 def transcribe_vocals_to_lrc(
     vocals_path: Path,
     model_dir: Path,
@@ -304,7 +562,12 @@ def transcribe_vocals_to_lrc(
     lyrics_hint: str | None = None,
     progress_cb: Callable[[str, float | None], None] | None = None,
 ) -> str:
-    """Transcribe an isolated vocals stem into word-timed Enhanced LRC."""
+    """Transcribe an isolated vocals stem into word-timed Enhanced LRC.
+
+    Uses singing-safe Whisper settings: ``vad_filter=False`` (Silero speech VAD
+    drops sustained singing notes) and ``condition_on_previous_text=False``
+    (prevents numbered-list and loop hallucinations across musical breaks).
+    """
     if not is_known_whisper_model(whisper_model):
         raise ValueError(f"Unknown Whisper model: {whisper_model}")
 
@@ -314,7 +577,10 @@ def transcribe_vocals_to_lrc(
     model = _load_whisper_model(whisper_model, model_dir)
     kwargs: dict = {
         "word_timestamps": True,
-        "vad_filter": True,
+        "vad_filter": False,
+        "condition_on_previous_text": False,
+        "no_speech_threshold": 0.8,
+        "compression_ratio_threshold": 2.2,
     }
     if language and language.strip():
         kwargs["language"] = language.strip().lower()
@@ -329,7 +595,11 @@ def transcribe_vocals_to_lrc(
         seg_words: list[TimedWord] | None = None
         if getattr(seg, "words", None):
             seg_words = [
-                TimedWord(start=float(w.start), text=str(w.word))
+                TimedWord(
+                    start=float(w.start),
+                    end=float(w.end) if getattr(w, "end", None) is not None else None,
+                    text=str(w.word),
+                )
                 for w in seg.words
                 if str(getattr(w, "word", "")).strip()
             ]
@@ -345,11 +615,11 @@ def transcribe_vocals_to_lrc(
             pct = round(min(99.0, max(0.0, 100.0 * float(seg.end) / total_duration)), 1)
             progress_cb("transcribing", pct)
 
-    lrc = build_enhanced_lrc(segments, title=title, artist=artist)
+    lrc = build_enhanced_lrc(segments, title=title, artist=artist, split_lines=True)
     if not has_timed_lrc_lines(lrc):
         raise RuntimeError(
             "No sung lyrics were detected in the vocals stem. "
-            "Try a different model or paste an existing .lrc file."
+            "Try a different model or paste/search an existing .lrc file."
         )
     return lrc
 
@@ -358,7 +628,6 @@ def write_karaoke_zip(mp3_path: Path, lrc_path: Path, zip_path: Path) -> Path:
     """Bundle ``<Title>.mp3`` and ``<Title>.lrc`` into a Karaoke Stage ZIP."""
     tmp_zip = zip_path.with_suffix(".zip.tmp")
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # MP3 is already compressed — store directly for speed.
         zf.write(mp3_path, arcname=mp3_path.name, compress_type=zipfile.ZIP_STORED)
         zf.write(lrc_path, arcname=lrc_path.name, compress_type=zipfile.ZIP_DEFLATED)
     tmp_zip.replace(zip_path)
@@ -374,16 +643,21 @@ def build_karaoke_bundle(
     lyrics_text: str | None = None,
     whisper_model: str = DEFAULT_WHISPER_MODEL,
     language: str | None = None,
+    guide_vocal: float = 0.0,
     progress_cb: Callable[[str, float | None], None] | None = None,
 ) -> dict:
     """Create ``<Title>.mp3``, ``<Title>.lrc``, and ``<Title>.zip`` in ``output_dir``.
 
-    If ``lyrics_text`` already contains timed LRC lines, it is validated and paired
-    directly without needing Whisper. Otherwise, ``lyrics_text`` (if any) is used
-    as a prompt hint for local ``faster-whisper`` transcription of the Vocals stem.
+    Lyrics strategy:
+    1. If ``lyrics_text`` already has timed ``[mm:ss.xx]`` lines -> validate & pair directly.
+    2. If ``lyrics_text`` is plain untimed lyrics AND ``stable-ts`` is installed ->
+       forced-align the exact lyrics onto the isolated Vocals stem.
+    3. Otherwise -> transcribe the isolated Vocals stem with singing-tuned ``faster-whisper``
+       (using ``lyrics_text`` as an ``initial_prompt`` hint if provided).
     """
     clean_title = sanitize_song_title(title)
     clean_artist = artist.strip() if artist and artist.strip() else None
+    guide = max(0.0, min(0.5, float(guide_vocal or 0.0)))
 
     vocals, instrumental, backing = classify_stems(stem_paths)
     mp3_path = output_dir / f"{clean_title}.mp3"
@@ -392,11 +666,25 @@ def build_karaoke_bundle(
 
     if progress_cb:
         progress_cb("packaging", None)
-    ensure_karaoke_mp3(instrumental, backing, mp3_path)
+    ensure_karaoke_mp3(instrumental, backing, mp3_path, vocals=vocals, guide_vocal=guide)
 
     if lyrics_text and has_timed_lrc_lines(lyrics_text):
         lrc_content = normalize_user_lrc(lyrics_text, title=clean_title, artist=clean_artist)
         lrc_source = "provided"
+    elif lyrics_text and lyrics_text.strip() and check_aligner() is not None:
+        if vocals is None:
+            raise RuntimeError("Could not locate a Vocals stem for forced alignment.")
+        lrc_content = align_lyrics_to_vocals(
+            vocals_path=vocals,
+            plain_lyrics=lyrics_text,
+            model_dir=model_dir,
+            title=clean_title,
+            artist=clean_artist,
+            whisper_model=whisper_model,
+            language=language,
+            progress_cb=progress_cb,
+        )
+        lrc_source = f"aligned:{whisper_model}"
     else:
         if vocals is None:
             raise RuntimeError(
@@ -427,6 +715,7 @@ def build_karaoke_bundle(
         "lrc": lrc_path.name,
         "zip": zip_path.name,
         "lrc_source": lrc_source,
+        "guide_vocal": guide,
     }
 
 
