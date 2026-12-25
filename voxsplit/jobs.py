@@ -77,7 +77,7 @@ class Job:
     def allowed_filenames(self) -> set[str]:
         names = set(self.files)
         if self.karaoke_files:
-            for key in ("mp3", "lrc", "zip"):
+            for key in ("mp3", "lrc", "zip", "vocals", "melody"):
                 val = self.karaoke_files.get(key)
                 if val:
                     names.add(str(val))

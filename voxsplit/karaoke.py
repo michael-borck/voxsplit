@@ -24,6 +24,10 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +35,15 @@ WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 
-BACKING_STYLES = ("dulled", "synth_melody", "sing_along", "pure", "guide_soft", "guide_medium")
+BACKING_STYLES = (
+    "dulled",
+    "synth_melody",
+    "vocal_slider",
+    "sing_along",
+    "pure",
+    "guide_soft",
+    "guide_medium",
+)
 DEFAULT_BACKING_STYLE = "dulled"
 
 
@@ -88,6 +100,11 @@ _LINE_AGREEMENT_SECONDS = 1.5
 _MIN_LINE_AGREEMENT = 0.6
 _MAX_SYNCED_CANDIDATES = 3
 
+# <Title>.melody.json: see KARAOKE_PACK.md. Karaoke Stage reads this, so bump the version
+# if the meaning of a field changes.
+_MELODY_VERSION = 1
+_MELODY_STEP_SECONDS = 0.02
+
 # Single-slot Whisper model caches (safe under JobStore's single-worker executor).
 _cached_whisper_key: tuple[str, str, str] | None = None
 _cached_whisper_model: object | None = None
@@ -108,6 +125,17 @@ class TimedSegment:
     end: float
     text: str
     words: list[TimedWord] | None = None
+
+
+@dataclass
+class Melody:
+    """The sung pitch of a vocals stem, one value per analysis frame."""
+
+    times: np.ndarray  # seconds
+    midi: np.ndarray  # smoothed pitch, also filled in between notes
+    voiced: np.ndarray  # True while a note is being sung
+    level: np.ndarray  # loudness, 0 to 1
+    duration: float
 
 
 @dataclass
@@ -513,39 +541,28 @@ def _media_duration(path: Path) -> float | None:
         return None
 
 
-def synthesize_guide_melody(
-    vocals_path: Path,
-    dst_wav: Path,
-    progress_cb: Callable[[str, float | None], None] | None = None,
-) -> Path:
-    """Extract vocal pitch contour (F0) and synthesize a warm flute/piano guide melody WAV."""
+def track_melody(vocals_path: Path) -> Melody:
+    """Follow the sung pitch (F0) through an isolated vocals stem."""
     try:
         import librosa
         import numpy as np
-        import soundfile as sf
         from scipy.ndimage import gaussian_filter1d, median_filter
     except ImportError as exc:
-        raise RuntimeError(
-            "Synth guide melody requires librosa, numpy, scipy, and soundfile."
-        ) from exc
+        raise RuntimeError("Melody tracking requires librosa, numpy, and scipy.") from exc
 
-    if progress_cb:
-        progress_cb("synthesizing_melody", None)
-
-    analysis_sr = 22050
+    sample_rate = 22050
     hop_length = 256
     frame_length = 2048
-    out_sr = 44100
 
-    y, _ = librosa.load(str(vocals_path), sr=analysis_sr, mono=True)
+    y, _ = librosa.load(str(vocals_path), sr=sample_rate, mono=True)
     if y.size == 0:
-        raise RuntimeError("Vocals stem is empty; cannot synthesize guide melody")
+        raise RuntimeError("Vocals stem is empty; there is no melody to track")
 
     f0, _voiced_flag, _voiced_prob = librosa.pyin(
         y,
         fmin=float(librosa.note_to_hz("C2")),
         fmax=float(librosa.note_to_hz("C6")),
-        sr=analysis_sr,
+        sr=sample_rate,
         frame_length=frame_length,
         hop_length=hop_length,
     )
@@ -556,35 +573,75 @@ def synthesize_guide_melody(
 
     rms_peak = float(np.max(rms)) if n_frames > 0 else 0.0
     if rms_peak <= 1e-6:
-        raise RuntimeError("Vocals stem is silent; cannot synthesize guide melody")
+        raise RuntimeError("Vocals stem is silent; there is no melody to track")
 
     # pyin already decides voicing (f0 is NaN when unvoiced). Its voiced_prob runs low on
     # real singing, so gating on it as well discards about half of the correct notes.
-    active = np.isfinite(f0) & (rms >= 0.03 * rms_peak)
-    if not np.any(active):
-        raise RuntimeError("No clear vocal pitch detected to synthesize a guide melody")
+    voiced = np.isfinite(f0) & (rms >= 0.03 * rms_peak)
+    if not np.any(voiced):
+        raise RuntimeError("No clear vocal pitch detected")
 
-    # Smooth pitch in MIDI space across active regions to eliminate octave glitches & jitter.
-    midi = np.full(n_frames, np.nan, dtype=np.float64)
-    midi[active] = librosa.hz_to_midi(f0[active])
+    # Smooth in MIDI space, with gaps filled in, to remove octave glitches and jitter.
+    valid = np.flatnonzero(voiced)
+    filled = np.interp(np.arange(n_frames), valid, librosa.hz_to_midi(f0[valid]))
+    return Melody(
+        times=librosa.frames_to_time(np.arange(n_frames), sr=sample_rate, hop_length=hop_length),
+        midi=gaussian_filter1d(median_filter(filled, size=7), sigma=1.4),
+        voiced=voiced,
+        level=np.clip(rms / rms_peak, 0.0, 1.0),
+        duration=len(y) / float(sample_rate),
+    )
 
-    # Interpolate tiny unvoiced gaps (<= ~90ms) so notes stay legato, then median + gaussian smooth.
-    valid_idx = np.flatnonzero(np.isfinite(midi))
-    filled_midi = np.interp(np.arange(n_frames), valid_idx, midi[valid_idx])
-    smoothed_midi = gaussian_filter1d(median_filter(filled_midi, size=7), sigma=1.4)
-    smoothed_hz = librosa.midi_to_hz(smoothed_midi)
 
-    # Smooth amplitude envelope so note starts/ends fade gently without clicks.
-    env = np.where(active, np.sqrt(np.clip(rms / rms_peak, 0.0, 1.0)), 0.0)
+def write_melody_json(melody: Melody, dst: Path) -> Path:
+    """Write the melody as evenly spaced MIDI pitches, null where nothing is sung."""
+    import numpy as np
+
+    steps = np.arange(0.0, melody.duration, _MELODY_STEP_SECONDS)
+    after = np.clip(np.searchsorted(melody.times, steps), 1, len(melody.times) - 1)
+    nearer_before = steps - melody.times[after - 1] < melody.times[after] - steps
+    frames = np.where(nearer_before, after - 1, after)
+    payload = {
+        "format": "karaoke-melody",
+        "version": _MELODY_VERSION,
+        "step": _MELODY_STEP_SECONDS,
+        "midi": [round(float(melody.midi[f]), 1) if melody.voiced[f] else None for f in frames],
+    }
+    dst.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    return dst
+
+
+def synthesize_guide_melody(
+    vocals_path: Path,
+    dst_wav: Path,
+    progress_cb: Callable[[str, float | None], None] | None = None,
+    melody: Melody | None = None,
+) -> Path:
+    """Play the sung melody on a warm flute/piano-like synth and write it as a WAV."""
+    try:
+        import librosa
+        import numpy as np
+        import soundfile as sf
+        from scipy.ndimage import gaussian_filter1d
+    except ImportError as exc:
+        raise RuntimeError(
+            "Synth guide melody requires librosa, numpy, scipy, and soundfile."
+        ) from exc
+
+    if progress_cb:
+        progress_cb("synthesizing_melody", None)
+    if melody is None:
+        melody = track_melody(vocals_path)
+
+    # Smooth the loudness so notes start and end gently, without clicks.
+    env = np.where(melody.voiced, np.sqrt(melody.level), 0.0)
     env = gaussian_filter1d(env.astype(np.float64), sigma=2.2)
 
-    duration = len(y) / float(analysis_sr)
-    n_out = max(1, int(round(duration * out_sr)))
-    frame_times = librosa.frames_to_time(np.arange(n_frames), sr=analysis_sr, hop_length=hop_length)
-    sample_times = np.linspace(0.0, duration, n_out, endpoint=False)
-
-    hz_samples = np.interp(sample_times, frame_times, smoothed_hz)
-    env_samples = np.interp(sample_times, frame_times, env)
+    out_sr = 44100
+    n_out = max(1, int(round(melody.duration * out_sr)))
+    sample_times = np.linspace(0.0, melody.duration, n_out, endpoint=False)
+    hz_samples = np.interp(sample_times, melody.times, librosa.midi_to_hz(melody.midi))
+    env_samples = np.interp(sample_times, melody.times, env)
 
     # Warm flute/electric-piano harmonic blend (fundamental + soft 2nd & 3rd harmonics).
     phase = 2.0 * np.pi * np.cumsum(hz_samples / float(out_sr))
@@ -655,6 +712,7 @@ def ensure_karaoke_mp3(
     backing_style: str | None = None,
     bitrate: str = "192k",
     progress_cb: Callable[[str, float | None], None] | None = None,
+    melody: Melody | None = None,
 ) -> Path:
     """Create the ``<Title>.mp3`` backing track required by Karaoke Stage.
 
@@ -663,6 +721,7 @@ def ensure_karaoke_mp3(
     - ``"synth_melody"``: full backing track + synthesized guide melody instrument from vocals
     - ``"sing_along"``: the original song, rebuilt by adding the stems back together
     - ``"pure"``: pure instrumental (no lead vocal)
+    - ``"vocal_slider"``: same audio as ``pure``; the pack carries the vocals separately
     - ``"guide_soft"``: subtle raw guide vocal
     - ``"guide_medium"``: clear raw guide vocal
 
@@ -678,6 +737,8 @@ def ensure_karaoke_mp3(
         style = "guide_custom" if guide > 0.0 else "pure"
     elif style == "pure" and guide > 0.0:
         style = "guide_custom"
+    elif style == "vocal_slider":
+        style = "pure"
 
     base_stems = [instrumental] if instrumental is not None else list(backing_stems)
     if not base_stems:
@@ -716,7 +777,9 @@ def ensure_karaoke_mp3(
                 filters = mix.filters
                 if style == "synth_melody":
                     temp_melody = dst_mp3.with_suffix(".melody.wav")
-                    guide_path = synthesize_guide_melody(vocals, temp_melody, progress_cb=progress_cb)
+                    guide_path = synthesize_guide_melody(
+                        vocals, temp_melody, progress_cb=progress_cb, melody=melody
+                    )
                 if style == "dulled" and guide > 0.0:
                     gain = guide
                 else:
@@ -735,10 +798,10 @@ def ensure_karaoke_mp3(
             _run_ffmpeg(["-i", str(base_stems[0]), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
             return dst_mp3
 
-        amix = (
-            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
-            "alimiter=limit=0.98"
-        )
+        amix = f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0"
+        if backing_style != "vocal_slider":
+            # The limiter delays audio by 5 ms, which would put it out of step with the vocals file.
+            amix += ",alimiter=limit=0.98"
         filter_complex = ";".join([*filter_parts, amix])
         _run_ffmpeg(
             [*inputs, "-filter_complex", filter_complex, "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)]
@@ -1130,12 +1193,15 @@ def transcribe_vocals_to_lrc(
     return lrc
 
 
-def write_karaoke_zip(mp3_path: Path, lrc_path: Path, zip_path: Path) -> Path:
-    """Bundle ``<Title>.mp3`` and ``<Title>.lrc`` into a Karaoke Stage ZIP."""
+def write_karaoke_zip(
+    mp3_path: Path, lrc_path: Path, zip_path: Path, extras: list[Path] | None = None
+) -> Path:
+    """Bundle ``<Title>.mp3``, ``<Title>.lrc`` and any extra files into a Karaoke Stage ZIP."""
     tmp_zip = zip_path.with_suffix(".zip.tmp")
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(mp3_path, arcname=mp3_path.name, compress_type=zipfile.ZIP_STORED)
-        zf.write(lrc_path, arcname=lrc_path.name, compress_type=zipfile.ZIP_DEFLATED)
+        for path in (mp3_path, lrc_path, *(extras or [])):
+            stored = path.suffix.lower() == ".mp3"  # already compressed
+            zf.write(path, path.name, zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
     tmp_zip.replace(zip_path)
     return zip_path
 
@@ -1157,6 +1223,9 @@ def build_karaoke_bundle(
 ) -> dict:
     """Create ``<Title>.mp3``, ``<Title>.lrc``, and ``<Title>.zip`` in ``output_dir``.
 
+    The pack also holds ``<Title>.melody.json`` for scoring and, for the ``vocal_slider``
+    style, ``<Title>.vocals.mp3``. KARAOKE_PACK.md describes the files.
+
     Lyrics strategy:
     1. With no ``lyrics_text`` and ``lyrics_lookup`` on -> look the song up on LRCLIB.
     2. Timed ``[mm:ss.xx]`` lyrics -> keep the line times and, if ``stable-ts`` is installed
@@ -1174,6 +1243,30 @@ def build_karaoke_bundle(
     mp3_path = output_dir / f"{clean_title}.mp3"
     lrc_path = output_dir / f"{clean_title}.lrc"
     zip_path = output_dir / f"{clean_title}.zip"
+    melody_path = output_dir / f"{clean_title}.melody.json"
+    vocals_path = output_dir / f"{clean_title}.vocals.mp3"
+    if resolved_style == "vocal_slider" and vocals is None:
+        raise ValueError("The vocal slider needs the Vocals stem, which this job does not have")
+
+    melody: Melody | None = None
+    earlier_melody = next(iter(sorted(output_dir.glob("*.melody.json"))), None)
+    has_melody = False
+    if vocals is not None and earlier_melody is not None and resolved_style != "synth_melody":
+        # Tracking is slow and a job's vocals never change, so a re-prep reuses the result.
+        if earlier_melody != melody_path:
+            shutil.copy2(earlier_melody, melody_path)
+        has_melody = True
+    elif vocals is not None:
+        if progress_cb:
+            progress_cb("tracking_melody", None)
+        try:
+            melody = track_melody(vocals)
+            write_melody_json(melody, melody_path)
+            has_melody = True
+        except Exception as exc:
+            if resolved_style == "synth_melody":
+                raise
+            logger.warning("No melody for scoring in this pack: %s", exc)
 
     if progress_cb:
         progress_cb("packaging", None)
@@ -1185,7 +1278,12 @@ def build_karaoke_bundle(
         guide_vocal=guide,
         backing_style=resolved_style,
         progress_cb=progress_cb,
+        melody=melody,
     )
+    has_vocals_track = resolved_style == "vocal_slider"
+    if has_vocals_track:
+        # Encoded the same way as the backing track, so the two stay in step.
+        ensure_karaoke_mp3(vocals, [], vocals_path, backing_style="pure")
 
     can_align = vocals is not None and check_aligner() is not None
     matches: list[LyricsMatch] = []
@@ -1258,7 +1356,8 @@ def build_karaoke_bundle(
     if progress_cb:
         progress_cb("packaging", 99.0)
     lrc_path.write_text(lrc_content, encoding="utf-8")
-    write_karaoke_zip(mp3_path, lrc_path, zip_path)
+    extras = [p for p, wanted in ((vocals_path, has_vocals_track), (melody_path, has_melody)) if wanted]
+    write_karaoke_zip(mp3_path, lrc_path, zip_path, extras)
 
     return {
         "title": clean_title,
@@ -1266,6 +1365,8 @@ def build_karaoke_bundle(
         "mp3": mp3_path.name,
         "lrc": lrc_path.name,
         "zip": zip_path.name,
+        "vocals": vocals_path.name if has_vocals_track else None,
+        "melody": melody_path.name if has_melody else None,
         "lrc_source": lrc_source,
         "lyrics_match": match.label if match is not None else None,
         "guide_vocal": guide,
@@ -1287,7 +1388,8 @@ def update_karaoke_lrc(output_dir: Path, karaoke_meta: dict, new_lrc_text: str) 
         artist=karaoke_meta.get("artist"),
     )
     lrc_path.write_text(normalized, encoding="utf-8")
-    write_karaoke_zip(mp3_path, lrc_path, zip_path)
+    extras = [output_dir / karaoke_meta[key] for key in ("vocals", "melody") if karaoke_meta.get(key)]
+    write_karaoke_zip(mp3_path, lrc_path, zip_path, [p for p in extras if p.is_file()])
 
     updated = dict(karaoke_meta)
     updated["lrc_source"] = "edited"

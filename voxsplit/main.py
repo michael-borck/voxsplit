@@ -414,6 +414,9 @@ def _run_karaoke_cli(args: argparse.Namespace) -> None:
             dst_lrc = out_dir / bundle["lrc"]
             shutil.copy2(tmp_dir / bundle["mp3"], dst_mp3)
             shutil.copy2(tmp_dir / bundle["lrc"], dst_lrc)
+            for extra in (bundle["vocals"], bundle["melody"]):
+                if extra:
+                    shutil.copy2(tmp_dir / extra, out_dir / extra)
             if args.zip:
                 shutil.copy2(tmp_dir / bundle["zip"], out_dir / bundle["zip"])
             if args.keep_stems:

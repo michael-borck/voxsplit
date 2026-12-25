@@ -474,6 +474,7 @@ const PHASE_LABELS = {
   writing: "Finalizing stems…",
   synthesizing_melody: "Synthesizing guide melody from vocals…",
   transcribing: "Transcribing vocals to word-timed .lrc…",
+  tracking_melody: "Tracking the melody for scoring…",
   finding_lyrics: "Looking up lyrics on lrclib.net…",
   aligning: "Forced-aligning lyrics to vocals (stable-ts)…",
   packaging: "Building Karaoke Stage pack (.mp3 + .lrc)…",
@@ -482,6 +483,7 @@ const PHASE_LABELS = {
 const BACKING_STYLE_LABELS = {
   dulled: "Dulled Vocals",
   synth_melody: "Synth Guide Melody",
+  vocal_slider: "Vocal Slider",
   sing_along: "Sing-Along",
   pure: "Pure Instrumental",
   guide_soft: "Soft Vocal Guide",
@@ -518,6 +520,8 @@ function buildKaraokePanel(card, job) {
           <a class="btn-chip primary" href="${zipUrl}" download>Download ZIP</a>
           <a class="btn-chip" href="${mp3Url}" download>.mp3</a>
           <a class="btn-chip" href="${lrcUrl}" download>.lrc</a>
+          ${kf.vocals ? `<a class="btn-chip" href="${base}/${encodeURIComponent(kf.vocals)}${cacheBust}" download>.vocals.mp3</a>` : ""}
+          ${kf.melody ? `<a class="btn-chip" href="${base}/${encodeURIComponent(kf.melody)}${cacheBust}" download>.melody.json</a>` : ""}
           <button type="button" class="btn-chip edit-lrc-btn">Edit Lyrics</button>
           <button type="button" class="btn-chip reprep-karaoke-btn">Re-prep</button>
         </div>
@@ -1014,6 +1018,7 @@ function mountPostKaraokeForm(
         <span>Backing track style</span>
         <select class="pk-style">
           <option value="dulled">Dulled vocals (Recommended — warm melody)</option>
+          <option value="vocal_slider">Vocal slider (Set the vocal level in Karaoke Stage)</option>
           <option value="sing_along">Sing-along (Original song, vocals kept)</option>
           <option value="synth_melody">Synth guide melody (No singer — flute/piano)</option>
           <option value="pure">Pure instrumental (No lead vocal)</option>

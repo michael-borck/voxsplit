@@ -106,10 +106,14 @@ VoxSplit can prepare ready-to-import song packs (`<Title>.mp3` + word-timed Enha
   |---|---|
   | `dulled` (default) | Backing plus muffled lead vocal |
   | `synth_melody` | Backing plus a synth playing the sung melody |
+  | `vocal_slider` | Backing only, with the lead vocal as a separate file so the player can mix it in |
   | `sing_along` | The original song, vocals kept |
   | `guide_soft` / `guide_medium` | Backing plus a quiet / clear original vocal |
   | `pure` | Backing only |
 
+- **Scoring**: every pack carries the sung melody (`<Title>.melody.json`) for a player to
+  score against. [KARAOKE_PACK.md](KARAOKE_PACK.md) describes the pack files. The vocal
+  slider and melody scoring need a player that reads them; others ignore the extra files.
 - **Batch CLI**:
   ```bash
   voxsplit karaoke song1.mp3 song2.flac --out-dir ./karaoke-pack

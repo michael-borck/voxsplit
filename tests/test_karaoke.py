@@ -1,3 +1,4 @@
+import json
 import sys
 import time
 import types
@@ -304,7 +305,7 @@ def test_dulled_and_synth_melody_backing_styles(tmp_path, monkeypatch):
         ffmpeg_calls.append(args)
         Path(args[-1]).write_bytes(b"ID3-styled")
 
-    def fake_synth(vocals_path, dst_wav, progress_cb=None):
+    def fake_synth(vocals_path, dst_wav, progress_cb=None, melody=None):
         dst_wav.write_bytes(b"RIFF-melody")
         return dst_wav
 
@@ -340,6 +341,15 @@ def test_dulled_and_synth_melody_backing_styles(tmp_path, monkeypatch):
     assert "lowpass" not in cmd_sing
     with pytest.raises(ValueError, match="Vocals stem"):
         karaoke.ensure_karaoke_mp3(inst, [], tmp_path / "No.mp3", backing_style="sing_along")
+
+
+def test_vocal_slider_backing_from_four_stems_is_not_delayed(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(karaoke, "_run_ffmpeg", calls.append)
+    stems = [tmp_path / "drums.wav", tmp_path / "bass.wav"]
+    karaoke.ensure_karaoke_mp3(None, stems, tmp_path / "S.mp3", backing_style="vocal_slider")
+    assert "amix=inputs=2" in " ".join(calls[0])
+    assert "alimiter" not in " ".join(calls[0])
 
 
 def test_guide_gain_follows_the_song(monkeypatch):
@@ -773,3 +783,67 @@ def test_karaoke_cli_creates_folder_pair(tmp_path, monkeypatch):
     lrc_text = (out_dir / "Jingle Bells.lrc").read_text(encoding="utf-8")
     assert "[ar:Traditional]" in lrc_text
     assert "Dashing through the snow" in lrc_text
+
+
+def _fake_melody():
+    np = pytest.importorskip("numpy")
+    return karaoke.Melody(
+        times=np.arange(100) * 0.01,
+        midi=np.full(100, 60.04),
+        voiced=np.arange(100) >= 50,
+        level=np.ones(100),
+        duration=1.0,
+    )
+
+
+def test_melody_json_is_evenly_spaced_with_silence_as_null(tmp_path):
+    path = karaoke.write_melody_json(_fake_melody(), tmp_path / "m.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert (data["format"], data["version"], data["step"]) == ("karaoke-melody", 1, 0.02)
+    assert len(data["midi"]) == 50
+    assert data["midi"][:25] == [None] * 25
+    assert data["midi"][25:] == [60.0] * 25
+
+
+def test_vocal_slider_pack_carries_vocals_and_melody(tmp_path, monkeypatch):
+    stems = _fake_stems(tmp_path)
+    melody = _fake_melody()
+    tracked = []
+    monkeypatch.setattr(karaoke, "track_melody", lambda path: tracked.append(path) or melody)
+    lyrics = {"lyrics_text": "[00:01.00]<00:01.00>Hey"}
+
+    meta = karaoke.build_karaoke_bundle(title="Song", backing_style="vocal_slider", **lyrics, **stems)
+    names = ["Song.lrc", "Song.melody.json", "Song.mp3", "Song.vocals.mp3"]
+    with zipfile.ZipFile(tmp_path / meta["zip"]) as zf:
+        assert sorted(zf.namelist()) == names
+        assert zf.read("Song.mp3") == b"i"
+        assert zf.read("Song.vocals.mp3") == b"v"
+
+    # Editing the lyrics must not drop the extra files.
+    karaoke.update_karaoke_lrc(tmp_path, meta, "[00:01.00]Edited")
+    with zipfile.ZipFile(tmp_path / meta["zip"]) as zf:
+        assert sorted(zf.namelist()) == names
+
+    # A re-prep under another name reuses the melody, and only the slider style adds vocals.
+    again = karaoke.build_karaoke_bundle(title="Renamed", backing_style="pure", **lyrics, **stems)
+    assert (again["melody"], again["vocals"]) == ("Renamed.melody.json", None)
+    assert len(tracked) == 1
+
+    with pytest.raises(ValueError, match="Vocals stem"):
+        karaoke.build_karaoke_bundle(
+            tmp_path, [stems["stem_paths"][1], tmp_path / "abc_(Drums)_m.mp3"], tmp_path, "X",
+            backing_style="vocal_slider",
+        )
+
+
+def test_pack_is_still_made_when_no_melody_is_found(tmp_path, monkeypatch):
+    def nothing(path):
+        raise RuntimeError("No clear vocal pitch detected")
+
+    monkeypatch.setattr(karaoke, "track_melody", nothing)
+    meta = karaoke.build_karaoke_bundle(
+        title="Rap", backing_style="pure", lyrics_text="[00:01.00]Yo", **_fake_stems(tmp_path)
+    )
+    assert meta["melody"] is None
+    with zipfile.ZipFile(tmp_path / meta["zip"]) as zf:
+        assert sorted(zf.namelist()) == ["Rap.lrc", "Rap.mp3"]
