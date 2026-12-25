@@ -9,7 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml README.md LICENSE ./
-COPY voxsplit ./voxsplit
 
 RUN pip install \
     "fastapi>=0.115" \
@@ -17,8 +16,10 @@ RUN pip install \
     "python-multipart>=0.0.9" \
     "audio-separator[gpu]>=0.30" \
     "audioread>=3.0" \
-    "faster-whisper>=1.0" \
-    && pip install --no-deps -e .
+    "faster-whisper>=1.0"
+
+COPY voxsplit ./voxsplit
+RUN pip install --no-deps --no-build-isolation -e .
 
 EXPOSE 8399
 

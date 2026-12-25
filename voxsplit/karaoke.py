@@ -26,7 +26,7 @@ DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 
 _LRC_TIMESTAMP_RE = re.compile(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]")
-_AUDIO_EXT_RE = re.compile(r"\.(?:wav|mp3|flac|ogg|m4a|aac|wma)$", re.IGNORECASE)
+_AUDIO_EXT_RE = re.compile(r"\.(?:wav|mp3|flac|ogg|opus|m4a|aac|wma|webm|mp4|mkv|mov)$", re.IGNORECASE)
 _BREAK_THRESHOLD_SECONDS = 4.0
 
 # Single-slot Whisper model cache (safe under JobStore's single-worker executor).

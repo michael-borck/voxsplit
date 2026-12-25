@@ -18,7 +18,9 @@ const jobList = document.getElementById("job-list");
 const statusBar = document.getElementById("status-bar");
 const warningBanner = document.getElementById("warning-banner");
 
-const ALLOWED_EXTENSIONS = new Set([".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".wma"]);
+const ALLOWED_EXTENSIONS = new Set([
+  ".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".webm", ".mp4", ".mkv", ".mov",
+]);
 
 let selectedFile = null;
 let modelsLoaded = false;
@@ -63,7 +65,7 @@ function fileExtension(name) {
 }
 
 function defaultSongTitle(filename) {
-  return String(filename || "").replace(/\.(?:wav|mp3|flac|ogg|m4a|aac|wma)$/i, "").trim();
+  return String(filename || "").replace(/\.(?:wav|mp3|flac|ogg|opus|m4a|aac|wma|webm|mp4|mkv|mov)$/i, "").trim();
 }
 
 function selectFile(file) {
@@ -78,7 +80,9 @@ function selectFile(file) {
   if (!ALLOWED_EXTENSIONS.has(ext)) {
     selectedFile = null;
     fileName.textContent = "";
-    showUploadError(`Unsupported file type (${ext || "unknown"}). Use WAV, MP3, FLAC, OGG, M4A, AAC, or WMA.`);
+    showUploadError(
+      `Unsupported file type (${ext || "unknown"}). Use WAV, MP3, FLAC, OGG, OPUS, M4A, AAC, WMA, WEBM, MP4, MKV, or MOV.`
+    );
     updateSplitButton();
     return;
   }

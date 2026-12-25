@@ -18,6 +18,8 @@ from voxsplit.karaoke import TimedSegment, TimedWord
 def test_sanitize_song_title_preserves_internal_dots():
     assert karaoke.sanitize_song_title("Mr. Brightside.mp3") == "Mr. Brightside"
     assert karaoke.sanitize_song_title("Mr. Brightside") == "Mr. Brightside"
+    assert karaoke.sanitize_song_title("YouTube Track [abc123].webm") == "YouTube Track [abc123]"
+    assert karaoke.sanitize_song_title("clip.opus") == "clip"
     assert karaoke.sanitize_song_title("C:\\music\\01 - Song?.flac") == "01 - Song"
     assert karaoke.sanitize_song_title("...") == "Karaoke Track"
 

@@ -39,7 +39,20 @@ OUTPUT_DIR = DATA_DIR / "output"
 MODEL_DIR = DATA_DIR / "models"
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-ALLOWED_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".wma"}
+ALLOWED_EXTENSIONS = {
+    ".wav",
+    ".mp3",
+    ".flac",
+    ".ogg",
+    ".opus",
+    ".m4a",
+    ".aac",
+    ".wma",
+    ".webm",
+    ".mp4",
+    ".mkv",
+    ".mov",
+}
 MAX_UPLOAD_BYTES = int(os.environ.get("VOXSPLIT_MAX_UPLOAD_MB", "500")) * 1024 * 1024
 
 store = JobStore(output_dir=OUTPUT_DIR, model_dir=MODEL_DIR)

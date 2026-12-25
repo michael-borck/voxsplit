@@ -120,3 +120,48 @@ def test_progress_hook_degrades_gracefully(monkeypatch):
     monkeypatch.setitem(sys.modules, "audio_separator.separator.architectures", None)
     saved = engine._install_progress_hook(lambda *_: None)
     assert saved == []
+
+
+def test_run_separation_decodes_webm_container_and_cleans_temp_wav(tmp_path, monkeypatch):
+    seen_inputs: list[Path] = []
+
+    class FakeSeparator:
+        def __init__(self, model_file_dir, output_dir, output_format="WAV"):
+            self.output_dir = Path(output_dir)
+
+        def load_model(self, model_filename):
+            pass
+
+        def separate(self, input_path):
+            p = Path(input_path)
+            seen_inputs.append(p)
+            assert p.is_file()
+            out = self.output_dir / f"{p.stem}_(Vocals)_fake.wav"
+            out.write_bytes(b"V")
+            return [out.name]
+
+    def fake_decode(input_path: Path, staging_dir: Path) -> Path:
+        wav = staging_dir / f"{input_path.stem}.wav"
+        wav.write_bytes(b"RIFF")
+        return wav
+
+    fake_pkg = types.ModuleType("audio_separator")
+    fake_sep_mod = types.ModuleType("audio_separator.separator")
+    fake_sep_mod.Separator = FakeSeparator
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_sep_mod)
+    monkeypatch.setattr(engine, "_decode_container_to_wav", fake_decode)
+    engine.clear_model_cache()
+
+    try:
+        webm = tmp_path / "yt123.webm"
+        webm.write_bytes(b"fake-webm")
+        stems = engine.run_separation(
+            webm, tmp_path / "output" / "yt123", engine.DEFAULT_MODEL, tmp_path / "models"
+        )
+        assert len(stems) == 1
+        assert seen_inputs[0].suffix == ".wav"
+        # Temporary decoded WAV in _staging must be cleaned up.
+        assert not seen_inputs[0].exists()
+    finally:
+        engine.clear_model_cache()

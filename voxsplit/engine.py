@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import logging
 import shutil
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
@@ -54,6 +55,10 @@ MODELS = [
 DEFAULT_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
 OUTPUT_FORMATS = ("WAV", "FLAC", "MP3")
 DEFAULT_OUTPUT_FORMAT = "WAV"
+
+# Containers / codecs that soundfile/pydub can mishandle (or that may carry video tracks).
+# These are decoded to a temporary stereo WAV via ffmpeg before separation.
+CONTAINER_EXTENSIONS = {".webm", ".opus", ".mp4", ".mkv", ".mov"}
 
 PHASES = ("loading_model", "separating", "writing")
 
@@ -173,6 +178,41 @@ def _get_or_load_separator(
     return separator
 
 
+def _decode_container_to_wav(input_path: Path, staging_dir: Path) -> Path:
+    """Extract the audio track of a container (e.g. .webm/.mp4/.mkv/.opus) to WAV via ffmpeg."""
+    if not check_ffmpeg():
+        raise RuntimeError(
+            f"ffmpeg is required to decode {input_path.suffix} files but was not found on PATH"
+        )
+    wav_path = staging_dir / f"{input_path.stem}.wav"
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(input_path),
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(wav_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or not wav_path.is_file():
+        wav_path.unlink(missing_ok=True)
+        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"Could not extract audio from {input_path.name}: {detail}")
+    return wav_path
+
+
 def run_separation(
     input_path: Path,
     output_dir: Path,
@@ -194,11 +234,18 @@ def run_separation(
         if progress_cb:
             progress_cb(phase, percent)
 
+    decoded_wav: Path | None = None
+    effective_input = input_path
+    if input_path.suffix.lower() in CONTAINER_EXTENSIONS:
+        logger.info("Extracting audio from %s via ffmpeg", input_path.name)
+        decoded_wav = _decode_container_to_wav(input_path, staging_dir)
+        effective_input = decoded_wav
+
     saved = _install_progress_hook(report)
     try:
         separator = _get_or_load_separator(model, model_dir, staging_dir, fmt, report)
         report("separating", None)
-        output_files = separator.separate(str(input_path))
+        output_files = separator.separate(str(effective_input))
     except Exception:
         # Don't retain a potentially corrupted separator instance after failure.
         clear_model_cache()
@@ -206,6 +253,8 @@ def run_separation(
     finally:
         for module, attr, original in saved:
             setattr(module, attr, original)
+        if decoded_wav is not None:
+            decoded_wav.unlink(missing_ok=True)
 
     report("writing", 99.0)
     final_paths: list[Path] = []

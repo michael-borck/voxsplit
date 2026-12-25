@@ -82,6 +82,19 @@ def test_create_job_validation_errors(client):
     )
     assert res.status_code == 400
 
+    # WebM container (e.g. yt-dlp download) is accepted
+    res = client.post(
+        "/api/jobs",
+        files={"file": ("yt_song.webm", b"fake-webm-bytes", "audio/webm")},
+    )
+    assert res.status_code == 200
+    webm_id = res.json()["id"]
+    for _ in range(100):
+        if client.get(f"/api/jobs/{webm_id}").json()["status"] == "completed":
+            break
+        time.sleep(0.02)
+    assert client.delete(f"/api/jobs/{webm_id}").status_code == 200
+
     # Empty upload
     res = client.post(
         "/api/jobs",
