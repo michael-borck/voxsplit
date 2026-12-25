@@ -16,7 +16,8 @@ RUN pip install \
     "python-multipart>=0.0.9" \
     "audio-separator[gpu]>=0.30" \
     "audioread>=3.0" \
-    "faster-whisper>=1.0"
+    "faster-whisper>=1.0" \
+    "av>=11,<19"
 
 RUN pip install "stable-ts>=2.17"
 

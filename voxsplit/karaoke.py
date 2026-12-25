@@ -9,12 +9,15 @@ are imported lazily so base installs and CI remain lightweight.
 
 from __future__ import annotations
 
+import difflib
 import importlib.util
 import json
 import logging
 import re
 import shutil
+import statistics
 import subprocess
+import unicodedata
 import urllib.parse
 import urllib.request
 import zipfile
@@ -28,10 +31,35 @@ WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 
-BACKING_STYLES = ("dulled", "synth_melody", "pure", "guide_soft", "guide_medium")
+BACKING_STYLES = ("dulled", "synth_melody", "sing_along", "pure", "guide_soft", "guide_medium")
 DEFAULT_BACKING_STYLE = "dulled"
 
+
+@dataclass(frozen=True)
+class GuideMix:
+    """How a guide (lead vocal or synth melody) is levelled against the backing track."""
+
+    filters: str  # ffmpeg filters applied before the gain ("" for none)
+    target_db: float  # guide level relative to the backing while the lead is singing
+    max_gain: float
+    fallback_gain: float  # used when the levels cannot be measured
+
+
+GUIDE_MIXES = {
+    "dulled": GuideMix(
+        "highpass=f=180,lowpass=f=1800,equalizer=f=3000:width_type=q:width=1:g=-8", -7.0, 1.2, 0.35
+    ),
+    "synth_melody": GuideMix("lowpass=f=3200,aecho=0.8:0.7:45:0.18", -3.0, 2.0, 0.55),
+    "guide_soft": GuideMix("", -14.0, 0.7, 0.15),
+    "guide_medium": GuideMix("", -8.0, 0.7, 0.30),
+}
+
 _LRC_TIMESTAMP_RE = re.compile(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]")
+_LRC_WORD_TIMESTAMP_RE = re.compile(r"<\d{1,2}:\d{2}(?:\.\d{1,3})?>")
+_LRC_OFFSET_RE = re.compile(r"\[offset:\s*([+-]?\d+)\s*\]", re.IGNORECASE)
+_SECTION_LABEL_RE = re.compile(
+    r"^[\[(](?:intro|verse|pre-?chorus|chorus|bridge|outro|hook|refrain)\b.*[\])]$", re.IGNORECASE
+)
 _AUDIO_EXT_RE = re.compile(r"\.(?:wav|mp3|flac|ogg|opus|m4a|aac|wma|webm|mp4|mkv|mov)$", re.IGNORECASE)
 _YT_ID_RE = re.compile(r"\s*\[[A-Za-z0-9_-]{8,15}\]\s*$")
 _NOISE_TAG_RE = re.compile(
@@ -53,6 +81,13 @@ _HALLUCINATION_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# LRCLIB timings are only trusted when the matched recording is about as long as ours.
+_LRCLIB_MAX_DURATION_DIFF = 10.0
+_LRCLIB_MAX_DURATION_DIFF_UNCHECKED = 4.0  # stricter when no aligner can verify the timings
+_LINE_AGREEMENT_SECONDS = 1.5
+_MIN_LINE_AGREEMENT = 0.6
+_MAX_SYNCED_CANDIDATES = 3
+
 # Single-slot Whisper model caches (safe under JobStore's single-worker executor).
 _cached_whisper_key: tuple[str, str, str] | None = None
 _cached_whisper_model: object | None = None
@@ -73,6 +108,16 @@ class TimedSegment:
     end: float
     text: str
     words: list[TimedWord] | None = None
+
+
+@dataclass
+class LyricsMatch:
+    """Lyrics found on LRCLIB for a recording."""
+
+    text: str
+    synced: bool
+    label: str
+    artist_known: bool  # False when only the title matched, so it may be another song
 
 
 def check_transcriber() -> str | None:
@@ -284,7 +329,8 @@ def search_lrclib(
         if artist_name and artist_name.strip():
             params["artist_name"] = artist_name.strip()
     elif query and query.strip():
-        params["q"] = clean_media_title(query)
+        # macOS file names can hold decomposed accents, which LRCLIB does not match.
+        params["q"] = unicodedata.normalize("NFC", clean_media_title(query))
     else:
         return []
 
@@ -325,6 +371,82 @@ def search_lrclib(
     # Prefer synced results first.
     results.sort(key=lambda r: (not r["has_synced"],))
     return results
+
+
+def _match_tokens(text: str) -> set[str]:
+    folded = unicodedata.normalize("NFKD", text.lower())
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    folded = re.sub(r"['\u2019\u2018`]", "", folded)
+    return set(re.findall(r"\w+", folded))
+
+
+def _without_brackets(text: str) -> str:
+    return re.sub(r"[\(\[].*?[\)\]]", " ", text)
+
+
+def find_lyrics(
+    title: str,
+    artist: str | None = None,
+    duration: float | None = None,
+    can_verify: bool = False,
+) -> list[LyricsMatch]:
+    """Find this song on LRCLIB, best match first.
+
+    Synced lyrics come first, and only for recordings of about our length. One plain
+    entry may follow, for aligning to the vocals. ``can_verify`` says the caller will
+    check the timings against the vocals, which allows looser matches.
+    """
+    query = " ".join(part for part in (artist, title) if part)
+    # Drop "| 10th Anniversary" style suffixes and "(ft. ...)" credits.
+    query = re.split(r"\s*[|\uff5c]\s*", clean_media_title(query))[0]
+    query = re.sub(r"[\(\[]\s*(?:ft|feat|featuring)\b[^)\]]*[\)\]]", " ", query, flags=re.IGNORECASE)
+    query = re.sub(r"[-~]\s*(?:lyrics|official.*)$", " ", query, flags=re.IGNORECASE)
+    query = re.sub(r"\s+", " ", re.sub(r"\s[-~]\s", " ", query)).strip()
+    wanted = _match_tokens(query)
+    if not wanted:
+        return []
+    core_query = re.sub(r"\s+", " ", _without_brackets(query)).strip()
+    required = _match_tokens(core_query) or wanted
+
+    def matching(items: list[dict]) -> list[tuple[bool, float, dict]]:
+        found = []
+        for item in items:
+            all_track = _match_tokens(item["track_name"])
+            track = _match_tokens(_without_brackets(item["track_name"])) or all_track
+            artist_tokens = _match_tokens(item["artist_name"])
+            if not track or len(track & wanted) / len(track) < 0.75:
+                continue
+            # Words left over should name the artist, or this is another song or a cover.
+            rest = required - all_track
+            if rest and len(rest & (artist_tokens | {"the", "and"})) / len(rest) < 0.5:
+                continue
+            known = bool(artist_tokens) and len(artist_tokens & wanted) / len(artist_tokens) >= 0.5
+            length = item.get("duration")
+            diff = abs(float(length) - duration) if length and duration else 0.0
+            found.append((not known, diff, item))
+        return sorted(found, key=lambda f: f[:2])
+
+    candidates = matching(search_lrclib(query=query))
+    if not candidates and core_query and core_query != query:
+        candidates = matching(search_lrclib(query=core_query))
+
+    limit = _LRCLIB_MAX_DURATION_DIFF if can_verify else _LRCLIB_MAX_DURATION_DIFF_UNCHECKED
+    matches: list[LyricsMatch] = []
+    for unknown, diff, item in candidates:
+        text = item["synced_lyrics"]
+        if len(matches) == _MAX_SYNCED_CANDIDATES:
+            break
+        if not item["has_synced"] or diff > limit or (unknown and not can_verify):
+            continue
+        if all(text != m.text for m in matches):
+            label = f"{item['track_name']} \u2014 {item['artist_name']}"
+            matches.append(LyricsMatch(text, True, label, not unknown))
+    for unknown, _, item in candidates:
+        if item["plain_lyrics"] and not unknown:
+            label = f"{item['track_name']} \u2014 {item['artist_name']}"
+            matches.append(LyricsMatch(item["plain_lyrics"], False, label, True))
+            break
+    return matches
 
 
 def _stem_tag(path: Path) -> str:
@@ -376,6 +498,21 @@ def _run_ffmpeg(args: list[str]) -> None:
         raise RuntimeError(f"ffmpeg failed: {detail}")
 
 
+def _media_duration(path: Path) -> float | None:
+    """Length in seconds, or None if it cannot be read."""
+    if shutil.which("ffprobe") is None:
+        return None
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
 def synthesize_guide_melody(
     vocals_path: Path,
     dst_wav: Path,
@@ -404,7 +541,7 @@ def synthesize_guide_melody(
     if y.size == 0:
         raise RuntimeError("Vocals stem is empty; cannot synthesize guide melody")
 
-    f0, _voiced_flag, voiced_prob = librosa.pyin(
+    f0, _voiced_flag, _voiced_prob = librosa.pyin(
         y,
         fmin=float(librosa.note_to_hz("C2")),
         fmax=float(librosa.note_to_hz("C6")),
@@ -413,16 +550,17 @@ def synthesize_guide_melody(
         hop_length=hop_length,
     )
     rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
-    n_frames = min(len(f0), len(voiced_prob), len(rms))
+    n_frames = min(len(f0), len(rms))
     f0 = f0[:n_frames]
-    voiced_prob = voiced_prob[:n_frames]
     rms = rms[:n_frames]
 
     rms_peak = float(np.max(rms)) if n_frames > 0 else 0.0
     if rms_peak <= 1e-6:
         raise RuntimeError("Vocals stem is silent; cannot synthesize guide melody")
 
-    active = np.isfinite(f0) & (voiced_prob >= 0.42) & (rms >= 0.04 * rms_peak)
+    # pyin already decides voicing (f0 is NaN when unvoiced). Its voiced_prob runs low on
+    # real singing, so gating on it as well discards about half of the correct notes.
+    active = np.isfinite(f0) & (rms >= 0.03 * rms_peak)
     if not np.any(active):
         raise RuntimeError("No clear vocal pitch detected to synthesize a guide melody")
 
@@ -462,6 +600,52 @@ def synthesize_guide_melody(
     return dst_wav
 
 
+def _decode_mono(path: Path, sample_rate: int, filters: str = ""):
+    import numpy as np
+
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path)]
+    if filters:
+        args += ["-af", filters]
+    args += ["-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "-"]
+    proc = subprocess.run(args, capture_output=True, check=True)
+    return np.frombuffer(proc.stdout, dtype=np.float32)
+
+
+def _median_level_diff_db(guide, backing, frame: int) -> float | None:
+    """Median guide-minus-backing level in dB over the frames where the guide is sounding."""
+    import numpy as np
+
+    n = min(len(guide), len(backing)) // frame
+    if n == 0:
+        return None
+
+    def level(x):
+        power = np.mean(x[: n * frame].reshape(n, frame).astype(np.float64) ** 2, axis=1)
+        return 10.0 * np.log10(power + 1e-12)
+
+    guide_db, backing_db = level(guide), level(backing)
+    # Skip pauses in the guide and silent backing: neither says how loud the guide should be.
+    active = (guide_db > max(guide_db.max() - 30.0, -80.0)) & (backing_db > -60.0)
+    return float(np.median((guide_db - backing_db)[active])) if active.any() else None
+
+
+def _guide_gain(guide_path: Path, backing_stems: list[Path], mix: GuideMix) -> float:
+    """Gain that puts the guide at ``mix.target_db`` relative to this song's backing track."""
+    sample_rate = 16000
+    try:
+        guide = _decode_mono(guide_path, sample_rate, mix.filters)
+        stems = [_decode_mono(p, sample_rate) for p in backing_stems]
+        shortest = min(len(s) for s in stems)
+        backing = sum(s[:shortest] for s in stems)
+        diff = _median_level_diff_db(guide, backing, frame=sample_rate // 20)
+    except (ImportError, OSError, subprocess.CalledProcessError) as exc:
+        logger.warning("Could not measure guide level, using a fixed gain: %s", exc)
+        return mix.fallback_gain
+    if diff is None:
+        return mix.fallback_gain
+    return min(mix.max_gain, max(0.05, 10.0 ** ((mix.target_db - diff) / 20.0)))
+
+
 def ensure_karaoke_mp3(
     instrumental: Path | None,
     backing_stems: list[Path],
@@ -475,11 +659,15 @@ def ensure_karaoke_mp3(
     """Create the ``<Title>.mp3`` backing track required by Karaoke Stage.
 
     Supported ``backing_style`` values:
-    - ``"dulled"``: full backing track + lead vocals softened with warm low-pass EQ (~35%)
+    - ``"dulled"``: full backing track + lead vocals softened with warm low-pass EQ
     - ``"synth_melody"``: full backing track + synthesized guide melody instrument from vocals
+    - ``"sing_along"``: the original song, rebuilt by adding the stems back together
     - ``"pure"``: pure instrumental (no lead vocal)
-    - ``"guide_soft"``: subtle raw guide vocal (15%)
-    - ``"guide_medium"``: clear raw guide vocal (30%)
+    - ``"guide_soft"``: subtle raw guide vocal
+    - ``"guide_medium"``: clear raw guide vocal
+
+    Guides are levelled against each song's own backing (see ``GUIDE_MIXES``). A numeric
+    ``guide_vocal`` is an explicit choice and is applied as a plain gain.
     """
     dst_mp3.parent.mkdir(parents=True, exist_ok=True)
     guide = max(0.0, min(0.5, float(guide_vocal or 0.0)))
@@ -518,31 +706,30 @@ def ensure_karaoke_mp3(
 
     try:
         has_vocals = vocals is not None and vocals.is_file()
-        if style == "dulled" and has_vocals:
-            v_idx = len(base_stems)
-            vol = guide if guide > 0.0 else 0.35
-            inputs.extend(["-i", str(vocals)])
-            filter_parts.append(
-                f"[{v_idx}:a]highpass=f=180,lowpass=f=1800,"
-                f"equalizer=f=3000:width_type=q:width=1:g=-8,volume={vol:.3f}[gv]"
-            )
-            mix_labels.append("[gv]")
-        elif style == "synth_melody" and has_vocals:
-            temp_melody = dst_mp3.with_suffix(".melody.wav")
-            synthesize_guide_melody(vocals, temp_melody, progress_cb=progress_cb)
-            m_idx = len(base_stems)
-            inputs.extend(["-i", str(temp_melody)])
-            filter_parts.append(
-                f"[{m_idx}:a]lowpass=f=3200,aecho=0.8:0.7:45:0.18,volume=0.55[mel]"
-            )
-            mix_labels.append("[mel]")
-        elif style in ("guide_soft", "guide_medium", "guide_custom") and has_vocals:
-            vol = {"guide_soft": 0.15, "guide_medium": 0.30}.get(style, guide)
-            if vol > 0.0:
-                v_idx = len(base_stems)
-                inputs.extend(["-i", str(vocals)])
-                filter_parts.append(f"[{v_idx}:a]volume={vol:.3f}[gv]")
-                mix_labels.append("[gv]")
+        if has_vocals and style != "pure":
+            guide_path = vocals
+            filters = ""
+            if style == "sing_along":
+                gain = 1.0
+            elif style in GUIDE_MIXES:
+                mix = GUIDE_MIXES[style]
+                filters = mix.filters
+                if style == "synth_melody":
+                    temp_melody = dst_mp3.with_suffix(".melody.wav")
+                    guide_path = synthesize_guide_melody(vocals, temp_melody, progress_cb=progress_cb)
+                if style == "dulled" and guide > 0.0:
+                    gain = guide
+                else:
+                    gain = _guide_gain(guide_path, base_stems, mix)
+            else:
+                gain = guide
+            if gain > 0.0:
+                inputs.extend(["-i", str(guide_path)])
+                chain = ",".join(part for part in (filters, f"volume={gain:.3f}") if part)
+                filter_parts.append(f"[{len(base_stems)}:a]{chain}[guide]")
+                mix_labels.append("[guide]")
+        elif style == "sing_along":
+            raise ValueError("Sing-along needs the Vocals stem, which this job does not have")
 
         if len(mix_labels) == 1:
             _run_ffmpeg(["-i", str(base_stems[0]), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
@@ -634,6 +821,212 @@ def _load_stable_aligner(whisper_model: str, model_dir: Path):
     return model
 
 
+def _alignable_lyrics(text: str) -> str:
+    """Drop blank lines and ``[Chorus]``-style labels, which are not sung."""
+    lines = (line.strip() for line in text.splitlines())
+    return "\n".join(line for line in lines if line and not _SECTION_LABEL_RE.match(line))
+
+
+def _segments_from_alignment(aligned: object) -> list[TimedSegment]:
+    segments: list[TimedSegment] = []
+    for seg in getattr(aligned, "segments", None) or []:
+        words = [
+            TimedWord(
+                start=float(w.start),
+                end=float(w.end) if getattr(w, "end", None) is not None else None,
+                text=str(w.word),
+            )
+            for w in (getattr(seg, "words", None) or [])
+            if str(getattr(w, "word", "")).strip()
+        ]
+        segments.append(
+            TimedSegment(
+                start=float(seg.start),
+                end=float(seg.end),
+                text=str(seg.text or "").strip(),
+                words=words or None,
+            )
+        )
+    return segments
+
+
+def parse_lrc_lines(lrc_text: str) -> list[tuple[float, str]]:
+    """Return ``(seconds, text)`` per line in time order. Timed blank lines are kept."""
+    offset_match = _LRC_OFFSET_RE.search(lrc_text)
+    # By convention a positive offset shows the lyrics earlier.
+    offset = int(offset_match.group(1)) / 1000.0 if offset_match else 0.0
+    entries: list[tuple[float, str]] = []
+    for raw in lrc_text.splitlines():
+        stamps = list(_LRC_TIMESTAMP_RE.finditer(raw))
+        if not stamps:
+            continue
+        text = _LRC_WORD_TIMESTAMP_RE.sub("", raw[stamps[-1].end() :]).strip()
+        for stamp in stamps:
+            minutes, seconds = stamp.group(0)[1:-1].split(":")
+            entries.append((max(0.0, int(minutes) * 60 + float(seconds) - offset), text))
+    return sorted(entries, key=lambda e: e[0])
+
+
+def _words_per_line(lines: list[str], words: list[TimedWord]) -> list[list[TimedWord]]:
+    """Give each line its own words with the times the aligner found for them.
+
+    The aligner sometimes repeats or drops a word, so the two texts are matched
+    approximately. A line is left empty when less than half of it was found.
+    """
+    line_tokens = [line.split() for line in lines]
+    wanted = "".join(token for tokens in line_tokens for token in tokens)
+    char_word: list[int] = []  # which aligned word each heard character belongs to
+    heard = ""
+    for index, word in enumerate(words):
+        text = re.sub(r"\s+", "", word.text)
+        heard += text
+        char_word += [index] * len(text)
+    found: dict[int, int] = {}
+    matcher = difflib.SequenceMatcher(None, wanted.lower(), heard.lower(), autojunk=False)
+    for block in matcher.get_matching_blocks():
+        for k in range(block.size):
+            found[block.a + k] = char_word[block.b + k]
+
+    result: list[list[TimedWord]] = []
+    pos = 0
+    for tokens in line_tokens:
+        length = sum(len(t) for t in tokens)
+        hits = sorted({found[c] for c in range(pos, pos + length) if c in found})
+        if len(tokens) == 1 and "".join(words[h].text.strip() for h in hits) == tokens[0]:
+            # Languages written without spaces: use the aligner's own word breaks.
+            result.append([words[h] for h in hits])
+            pos += length
+            continue
+        timed: list[TimedWord | None] = []
+        for token in tokens:
+            chars = [found[c] for c in range(pos, pos + len(token)) if c in found]
+            pos += len(token)
+            if len(chars) * 2 >= len(token):
+                match = words[chars[0]]
+                timed.append(TimedWord(match.start, token, words[chars[-1]].end))
+            else:
+                timed.append(None)
+        known = [w for w in timed if w is not None]
+        if len(known) * 2 < len(tokens) or not known:
+            result.append([])
+            continue
+        previous = known[0]
+        for k, word in enumerate(timed):
+            if word is None:  # Shares its neighbour's time.
+                timed[k] = TimedWord(previous.start, tokens[k], previous.end)
+            else:
+                previous = word
+        result.append([w for w in timed if w is not None])
+    return result
+
+
+def _spread_words(text: str, start: float, end: float) -> list[TimedWord]:
+    """Estimate word times from word length, for lines the aligner could not place."""
+    tokens = text.split()
+    span = min(max(end - start, 0.1), 0.45 * len(tokens))
+    total = sum(len(t) + 1 for t in tokens)
+    words, at = [], start
+    for token in tokens:
+        length = span * (len(token) + 1) / total
+        words.append(TimedWord(start=at, end=at + length, text=token))
+        at += length
+    return words
+
+
+def _words_fit(words: list[TimedWord], start: float, end: float) -> bool:
+    if not words or abs(words[0].start - start) > 2.5 or words[-1].start > end + 0.5:
+        return False
+    # Words piled onto one moment mean the aligner ran out of audio to match.
+    piled = sum(b.start - a.start < 0.03 for a, b in zip(words, words[1:], strict=False))
+    return piled < 2
+
+
+def add_word_timings(
+    lrc_text: str,
+    vocals_path: Path,
+    model_dir: Path,
+    title: str | None = None,
+    artist: str | None = None,
+    whisper_model: str = DEFAULT_WHISPER_MODEL,
+    language: str | None = None,
+    progress_cb: Callable[[str, float | None], None] | None = None,
+) -> str | None:
+    """Add word timings to a line-timed LRC while keeping its lines and line times.
+
+    The lyrics are aligned to the vocals and compared with the LRC. If the LRC is
+    consistently early or late (a different intro), every line is shifted. Returns None
+    when the two disagree too much, meaning the LRC was timed to another recording.
+    """
+    entries = parse_lrc_lines(lrc_text)
+    sung = [i for i, (_, text) in enumerate(entries) if text and not _SECTION_LABEL_RE.match(text)]
+    if not sung:
+        return None
+    if progress_cb:
+        progress_cb("aligning", None)
+
+    model = _load_stable_aligner(whisper_model, model_dir)
+    lang = (language or "").strip().lower() or "en"
+    texts = [entries[i][1] for i in sung]
+    aligned = model.align(str(vocals_path), "\n".join(texts), language=lang, original_split=True)
+    flat = [w for seg in _segments_from_alignment(aligned) for w in (seg.words or [])]
+    per_line = _words_per_line(texts, flat)
+
+    diffs = [words[0].start - entries[i][0] for i, words in zip(sung, per_line, strict=True) if words]
+    shift = statistics.median(diffs) if diffs else 0.0
+    agreeing = sum(abs(d - shift) <= _LINE_AGREEMENT_SECONDS for d in diffs)
+    logger.info("LRC timing check: %d/%d lines agree, shift %+.1fs", agreeing, len(sung), shift)
+    if agreeing < len(sung) * _MIN_LINE_AGREEMENT:
+        return None
+    if abs(shift) < _LINE_AGREEMENT_SECONDS:
+        shift = 0.0  # Within the aligner's own error: trust the LRC.
+
+    audio = None
+    segments: list[TimedSegment] = []
+    for i, words in zip(sung, per_line, strict=True):
+        start = max(0.0, entries[i][0] + shift)
+        text = entries[i][1]
+        has_next = i + 1 < len(entries)
+        next_is_blank = has_next and not entries[i + 1][1]
+        end = max(entries[i + 1][0] + shift, start + 0.1) if has_next else start + 8.0
+
+        if not _words_fit(words, start, end):
+            # The whole-song pass lost its place here, so align just this line's audio.
+            rate = 16000
+            if audio is None:
+                audio = _decode_mono(vocals_path, rate)
+            lead_in = max(0.0, start - 0.3)
+            clip = audio[int(lead_in * rate) : int(min(end, start + 15.0) * rate)]
+            words = []
+            if len(clip) >= rate // 2:
+                local = model.align(clip, text, language=lang, original_split=True)
+                heard = [
+                    TimedWord(w.start + lead_in, w.text, None if w.end is None else w.end + lead_in)
+                    for seg in _segments_from_alignment(local)
+                    for w in (seg.words or [])
+                ]
+                words = _words_per_line([text], heard)[0]
+            if not _words_fit(words, start, end):
+                words = _spread_words(text, start, end)
+
+        # The LRC decides when the line starts, unless several words were already sung by
+        # then. (One early word is usually the aligner stretching it over a pause.)
+        if len(words) > 1 and words[1].start < start:
+            earliest = segments[-1].words[-1].start + 0.05 if segments else 0.0
+            start = min(start, max(earliest, words[0].start))
+        at, timed = start, []
+        for word in words:
+            at = min(max(at, word.start), end)
+            timed.append(TimedWord(start=at, end=word.end, text=word.text))
+        timed[0].start = start
+        if next_is_blank:
+            line_end = max(start, end - 0.5)  # build_enhanced_lrc blanks 0.5s after the line ends
+        else:
+            line_end = min(end, max(timed[-1].end or timed[-1].start, timed[-1].start))
+        segments.append(TimedSegment(start=start, end=line_end, text=text, words=timed))
+
+    return build_enhanced_lrc(segments, title=title, artist=artist, split_lines=False)
+
+
 def align_lyrics_to_vocals(
     vocals_path: Path,
     plain_lyrics: str,
@@ -652,31 +1045,14 @@ def align_lyrics_to_vocals(
 
     model = _load_stable_aligner(whisper_model, model_dir)
     lang = (language or "").strip().lower() or "en"
-    aligned = model.align(str(vocals_path), plain_lyrics.strip(), language=lang)
+    lyrics = _alignable_lyrics(plain_lyrics)
+    if not lyrics:
+        raise ValueError("The lyrics contain no words to align.")
+    aligned = model.align(str(vocals_path), lyrics, language=lang, original_split=True)
 
-    segments: list[TimedSegment] = []
-    for seg in getattr(aligned, "segments", []):
-        seg_words: list[TimedWord] | None = None
-        if getattr(seg, "words", None):
-            seg_words = [
-                TimedWord(
-                    start=float(w.start),
-                    end=float(w.end) if getattr(w, "end", None) is not None else None,
-                    text=str(w.word),
-                )
-                for w in seg.words
-                if str(getattr(w, "word", "")).strip()
-            ]
-        segments.append(
-            TimedSegment(
-                start=float(seg.start),
-                end=float(seg.end),
-                text=str(seg.text or "").strip(),
-                words=seg_words,
-            )
-        )
-
-    lrc = build_enhanced_lrc(segments, title=title, artist=artist, split_lines=True)
+    segments = _segments_from_alignment(aligned)
+    # Keep the line breaks the lyrics came with; only split text pasted as one block.
+    lrc = build_enhanced_lrc(segments, title=title, artist=artist, split_lines="\n" not in lyrics)
     if not has_timed_lrc_lines(lrc):
         raise RuntimeError("Forced alignment could not match the lyrics to the vocals audio.")
     return lrc
@@ -775,16 +1151,19 @@ def build_karaoke_bundle(
     language: str | None = None,
     guide_vocal: float = 0.0,
     backing_style: str | None = None,
+    lyrics_lookup: bool = False,
+    word_timings: bool = True,
     progress_cb: Callable[[str, float | None], None] | None = None,
 ) -> dict:
     """Create ``<Title>.mp3``, ``<Title>.lrc``, and ``<Title>.zip`` in ``output_dir``.
 
     Lyrics strategy:
-    1. If ``lyrics_text`` already has timed ``[mm:ss.xx]`` lines -> validate & pair directly.
-    2. If ``lyrics_text`` is plain untimed lyrics AND ``stable-ts`` is installed ->
-       forced-align the exact lyrics onto the isolated Vocals stem.
-    3. Otherwise -> transcribe the isolated Vocals stem with singing-tuned ``faster-whisper``
-       (using ``lyrics_text`` as an ``initial_prompt`` hint if provided).
+    1. With no ``lyrics_text`` and ``lyrics_lookup`` on -> look the song up on LRCLIB.
+    2. Timed ``[mm:ss.xx]`` lyrics -> keep the line times and, if ``stable-ts`` is installed
+       and ``word_timings`` is on, add word timings from the Vocals stem.
+    3. Plain lyrics and ``stable-ts`` installed -> forced-align them onto the Vocals stem.
+    4. Otherwise -> transcribe the Vocals stem with singing-tuned ``faster-whisper``
+       (using any lyrics as an ``initial_prompt`` hint).
     """
     clean_title = sanitize_song_title(title)
     clean_artist = artist.strip() if artist and artist.strip() else None
@@ -808,39 +1187,72 @@ def build_karaoke_bundle(
         progress_cb=progress_cb,
     )
 
+    can_align = vocals is not None and check_aligner() is not None
+    matches: list[LyricsMatch] = []
+    if lyrics_lookup and not (lyrics_text and lyrics_text.strip()):
+        if progress_cb:
+            progress_cb("finding_lyrics", None)
+        try:
+            matches = find_lyrics(clean_title, clean_artist, _media_duration(mp3_path), can_verify=can_align)
+        except (OSError, ValueError) as exc:
+            logger.warning("LRCLIB lookup failed, transcribing instead: %s", exc)
+
+    match: LyricsMatch | None = None
+    lrc_content: str | None = None
+    lrc_source = ""
+    common = {
+        "vocals_path": vocals,
+        "model_dir": model_dir,
+        "title": clean_title,
+        "artist": clean_artist,
+        "whisper_model": whisper_model,
+        "language": language,
+        "progress_cb": progress_cb,
+    }
+
+    def with_words(text: str) -> str | None:
+        """Word-timed LRC, the line-timed LRC if words cannot be added, or None if it doesn't fit."""
+        if word_timings and can_align and not _LRC_WORD_TIMESTAMP_RE.search(text):
+            try:
+                return add_word_timings(text, **common)
+            except Exception as exc:
+                logger.warning("Could not add word timings, keeping line timings: %s", exc)
+        return normalize_user_lrc(text, title=clean_title, artist=clean_artist)
+
+    def source(origin: str, lrc: str) -> str:
+        return f"{origin}+words" if _LRC_WORD_TIMESTAMP_RE.search(lrc) else origin
+
     if lyrics_text and has_timed_lrc_lines(lyrics_text):
-        lrc_content = normalize_user_lrc(lyrics_text, title=clean_title, artist=clean_artist)
-        lrc_source = "provided"
-    elif lyrics_text and lyrics_text.strip() and check_aligner() is not None:
+        # The user chose these lyrics, so keep them even if the timings look off.
+        lrc_content = with_words(lyrics_text) or normalize_user_lrc(
+            lyrics_text, title=clean_title, artist=clean_artist
+        )
+        lrc_source = source("provided", lrc_content)
+    for candidate in matches:
+        if candidate.synced:
+            lrc_content = with_words(candidate.text)
+            if lrc_content is not None:
+                match = candidate
+                lrc_source = source("lrclib", lrc_content)
+                break
+        elif can_align:
+            # Right song, but no timings that fit this recording: time the words ourselves.
+            match = candidate
+            lyrics_text = candidate.text
+            break
+
+    if lrc_content is None and lyrics_text and lyrics_text.strip() and check_aligner() is not None:
         if vocals is None:
             raise RuntimeError("Could not locate a Vocals stem for forced alignment.")
-        lrc_content = align_lyrics_to_vocals(
-            vocals_path=vocals,
-            plain_lyrics=lyrics_text,
-            model_dir=model_dir,
-            title=clean_title,
-            artist=clean_artist,
-            whisper_model=whisper_model,
-            language=language,
-            progress_cb=progress_cb,
-        )
-        lrc_source = f"aligned:{whisper_model}"
-    else:
+        lrc_content = align_lyrics_to_vocals(plain_lyrics=lyrics_text, **common)
+        lrc_source = f"{'lrclib+' if match is not None else ''}aligned:{whisper_model}"
+    elif lrc_content is None:
         if vocals is None:
             raise RuntimeError(
                 "Could not locate a Vocals stem for transcription. "
                 "Provide timed .lrc lyrics or use a vocal separation model."
             )
-        lrc_content = transcribe_vocals_to_lrc(
-            vocals_path=vocals,
-            model_dir=model_dir,
-            title=clean_title,
-            artist=clean_artist,
-            whisper_model=whisper_model,
-            language=language,
-            lyrics_hint=lyrics_text,
-            progress_cb=progress_cb,
-        )
+        lrc_content = transcribe_vocals_to_lrc(lyrics_hint=lyrics_text, **common)
         lrc_source = f"whisper:{whisper_model}"
 
     if progress_cb:
@@ -855,6 +1267,7 @@ def build_karaoke_bundle(
         "lrc": lrc_path.name,
         "zip": zip_path.name,
         "lrc_source": lrc_source,
+        "lyrics_match": match.label if match is not None else None,
         "guide_vocal": guide,
         "backing_style": resolved_style,
     }

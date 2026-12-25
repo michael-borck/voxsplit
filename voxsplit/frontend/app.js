@@ -15,6 +15,7 @@ const whisperModelSelect = document.getElementById("whisper-model");
 const karaokeLangInput = document.getElementById("karaoke-lang");
 const karaokeStyleSelect = document.getElementById("karaoke-style");
 const karaokeLyricsInput = document.getElementById("karaoke-lyrics");
+const karaokeLookupToggle = document.getElementById("karaoke-lookup");
 const lrclibSearchBtn = document.getElementById("lrclib-search-btn");
 const lrclibStatus = document.getElementById("lrclib-status");
 const lrclibResults = document.getElementById("lrclib-results");
@@ -179,7 +180,9 @@ async function runLrclibSearch({ query, resultsEl, lyricsEl, titleEl, artistEl, 
           if (statusEl) {
             statusEl.hidden = false;
             statusEl.textContent =
-              "Loaded synced .lrc (tip: if your video has a long intro, use Shift all in Edit Lyrics).";
+              karaokeAligner
+                ? "Loaded synced .lrc — word timings will be added from the vocals."
+                : "Loaded synced .lrc (tip: if your video has a long intro, use Shift all in Edit Lyrics).";
           }
         } else if (item.plain_lyrics) {
           lyricsEl.value = item.plain_lyrics;
@@ -364,6 +367,7 @@ splitBtn.addEventListener("click", async () => {
       if (karaokeLyricsInput.value.trim()) form.append("lyrics", karaokeLyricsInput.value.trim());
       form.append("whisper_model", whisperModelSelect.value);
       form.append("backing_style", karaokeStyleSelect.value);
+      form.append("lyrics_lookup", karaokeLookupToggle.checked ? "true" : "false");
       if (karaokeLangInput.value.trim()) form.append("language", karaokeLangInput.value.trim());
     }
     const res = await fetch("/api/jobs", { method: "POST", body: form });
@@ -470,6 +474,7 @@ const PHASE_LABELS = {
   writing: "Finalizing stems…",
   synthesizing_melody: "Synthesizing guide melody from vocals…",
   transcribing: "Transcribing vocals to word-timed .lrc…",
+  finding_lyrics: "Looking up lyrics on lrclib.net…",
   aligning: "Forced-aligning lyrics to vocals (stable-ts)…",
   packaging: "Building Karaoke Stage pack (.mp3 + .lrc)…",
 };
@@ -477,6 +482,7 @@ const PHASE_LABELS = {
 const BACKING_STYLE_LABELS = {
   dulled: "Dulled Vocals",
   synth_melody: "Synth Guide Melody",
+  sing_along: "Sing-Along",
   pure: "Pure Instrumental",
   guide_soft: "Soft Vocal Guide",
   guide_medium: "Clear Vocal Guide",
@@ -494,7 +500,8 @@ function buildKaraokePanel(card, job) {
     const zipUrl = `${base}/${encodeURIComponent(kf.zip)}${cacheBust}`;
     const mp3Url = `${base}/${encodeURIComponent(kf.mp3)}${cacheBust}`;
     const lrcUrl = `${base}/${encodeURIComponent(kf.lrc)}${cacheBust}`;
-    const sourceBadge = kf.lrc_source ? `<span class="pill">${escapeHtml(kf.lrc_source)}</span>` : "";
+    const matchHint = kf.lyrics_match ? ` title="Lyrics matched on LRCLIB: ${escapeHtml(kf.lyrics_match)}"` : "";
+    const sourceBadge = kf.lrc_source ? `<span class="pill"${matchHint}>${escapeHtml(kf.lrc_source)}</span>` : "";
     const styleName = BACKING_STYLE_LABELS[kf.backing_style] || (
       kf.guide_vocal > 0 ? `Guide ${Math.round(kf.guide_vocal * 100)}%` : "Pure Instrumental"
     );
@@ -1007,14 +1014,19 @@ function mountPostKaraokeForm(
         <span>Backing track style</span>
         <select class="pk-style">
           <option value="dulled">Dulled vocals (Recommended — warm melody)</option>
+          <option value="sing_along">Sing-along (Original song, vocals kept)</option>
           <option value="synth_melody">Synth guide melody (No singer — flute/piano)</option>
           <option value="pure">Pure instrumental (No lead vocal)</option>
-          <option value="guide_soft">Subtle raw vocal guide (15%)</option>
-          <option value="guide_medium">Clear raw vocal guide (30%)</option>
+          <option value="guide_soft">Quiet original vocal</option>
+          <option value="guide_medium">Clear original vocal</option>
         </select>
       </label>
     </div>
     ${reuseHtml}
+    <label class="checkbox-label" style="margin-top:0.5rem;font-size:0.82rem">
+      <input type="checkbox" class="pk-lookup" checked />
+      <span>With no lyrics below, look them up on lrclib.net (sends the title and artist) before transcribing</span>
+    </label>
     <div class="lyrics-field">
       <div class="lyrics-label-row">
         <span>Optional synced <code>.lrc</code> or plain lyrics (auto-aligned with stable-ts)</span>
@@ -1068,6 +1080,7 @@ function mountPostKaraokeForm(
         backing_style: styleEl.value,
         reuse_lrc: Boolean(reuseEl && reuseEl.checked && !pastedLyrics),
         lyrics: pastedLyrics,
+        lyrics_lookup: formEl.querySelector(".pk-lookup").checked,
       };
       const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/karaoke`, {
         method: "POST",

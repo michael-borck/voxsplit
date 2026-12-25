@@ -67,6 +67,7 @@ class KaraokePrepRequest(BaseModel):
     guide_vocal: float = 0.0
     backing_style: str | None = None
     reuse_lrc: bool = False
+    lyrics_lookup: bool = True
 
 
 class LrcUpdateRequest(BaseModel):
@@ -188,6 +189,7 @@ async def create_job(
     language: str | None = Form(None),
     guide_vocal: float = Form(0.0),
     backing_style: str | None = Form(None),
+    lyrics_lookup: bool = Form(True),
 ) -> dict:
     if not engine.is_known_model(model):
         raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
@@ -242,6 +244,7 @@ async def create_job(
             "language": language,
             "guide_vocal": guide_vocal,
             "backing_style": backing_style,
+            "lyrics_lookup": lyrics_lookup,
         }
 
     job = store.create(
@@ -289,6 +292,7 @@ def prep_karaoke_for_job(job_id: str, body: KaraokePrepRequest) -> dict:
             guide_vocal=body.guide_vocal,
             backing_style=body.backing_style,
             reuse_lrc=body.reuse_lrc,
+            lyrics_lookup=body.lyrics_lookup,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
@@ -404,6 +408,7 @@ def _run_karaoke_cli(args: argparse.Namespace) -> None:
                 language=args.language,
                 guide_vocal=args.guide_vocal,
                 backing_style=args.backing_style,
+                lyrics_lookup=not args.no_lrclib,
             )
             dst_mp3 = out_dir / bundle["mp3"]
             dst_lrc = out_dir / bundle["lrc"]
@@ -417,7 +422,8 @@ def _run_karaoke_cli(args: argparse.Namespace) -> None:
                 for s in stems:
                     shutil.copy2(s, keep_dir / s.name)
         print(f"  -> {dst_mp3}")
-        print(f"  -> {dst_lrc}")
+        lyrics_from = bundle["lyrics_match"]
+        print(f"  -> {dst_lrc} ({bundle['lrc_source']}{f': {lyrics_from}' if lyrics_from else ''})")
 
     print(f"Done! Import '{out_dir}' in Karaoke Stage via Add Song -> Select Folder.")
 
@@ -454,10 +460,15 @@ def main(argv: list[str] | None = None) -> None:
     kar_p.add_argument("--artist", default=None, help="Artist metadata for [ar:] LRC tag")
     kar_p.add_argument("--lyrics-file", default=None, help="Existing .lrc or plain lyrics .txt hint")
     kar_p.add_argument(
+        "--no-lrclib",
+        action="store_true",
+        help="Don't look lyrics up on lrclib.net (which sends it the song title and artist)",
+    )
+    kar_p.add_argument(
         "--backing-style",
         default=karaoke.DEFAULT_BACKING_STYLE,
         choices=karaoke.BACKING_STYLES,
-        help="Backing track style: dulled (default), synth_melody, pure, guide_soft, guide_medium",
+        help="Backing track style (default: dulled); sing_along keeps the original vocals",
     )
     kar_p.add_argument(
         "--guide-vocal",

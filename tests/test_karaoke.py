@@ -15,6 +15,11 @@ from voxsplit.jobs import JobStore
 from voxsplit.karaoke import TimedSegment, TimedWord
 
 
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    monkeypatch.setattr(karaoke, "search_lrclib", lambda **kwargs: [])
+
+
 def test_sanitize_song_title_preserves_internal_dots():
     assert karaoke.sanitize_song_title("Mr. Brightside.mp3") == "Mr. Brightside"
     assert karaoke.sanitize_song_title("Mr. Brightside") == "Mr. Brightside"
@@ -221,7 +226,8 @@ def test_build_karaoke_bundle_uses_stable_ts_forced_alignment_for_plain_lyrics(t
     aligned_calls: list[tuple[str, str]] = []
 
     class FakeAligner:
-        def align(self, audio_path, text, language="en"):
+        def align(self, audio_path, text, language="en", original_split=False):
+            assert original_split
             aligned_calls.append((text, language))
             return SimpleNamespace(
                 segments=[
@@ -310,13 +316,15 @@ def test_dulled_and_synth_melody_backing_styles(tmp_path, monkeypatch):
     voc.write_bytes(b"v")
     inst.write_bytes(b"i")
 
+    monkeypatch.setattr(karaoke, "_guide_gain", lambda path, stems, mix: 0.777)
+
     # 1. Dulled vocals EQ preset
     dst_dulled = tmp_path / "Dulled.mp3"
     karaoke.ensure_karaoke_mp3(inst, [], dst_dulled, vocals=voc, backing_style="dulled")
     cmd_dulled = " ".join(ffmpeg_calls[-1])
     assert "lowpass=f=1800" in cmd_dulled
     assert "highpass=f=180" in cmd_dulled
-    assert "volume=0.350" in cmd_dulled
+    assert "volume=0.777" in cmd_dulled
 
     # 2. Synth guide melody preset + temp file cleanup
     dst_synth = tmp_path / "Synth.mp3"
@@ -324,6 +332,209 @@ def test_dulled_and_synth_melody_backing_styles(tmp_path, monkeypatch):
     cmd_synth = " ".join(ffmpeg_calls[-1])
     assert "aecho=" in cmd_synth
     assert not dst_synth.with_suffix(".melody.wav").exists()
+
+    # 3. Sing-along adds the untouched vocals back at full level
+    karaoke.ensure_karaoke_mp3(inst, [], tmp_path / "Sing.mp3", vocals=voc, backing_style="sing_along")
+    cmd_sing = " ".join(ffmpeg_calls[-1])
+    assert "volume=1.000" in cmd_sing
+    assert "lowpass" not in cmd_sing
+    with pytest.raises(ValueError, match="Vocals stem"):
+        karaoke.ensure_karaoke_mp3(inst, [], tmp_path / "No.mp3", backing_style="sing_along")
+
+
+def test_guide_gain_follows_the_song(monkeypatch):
+    np = pytest.importorskip("numpy")
+    mix = karaoke.GuideMix("", target_db=-6.0, max_gain=1.0, fallback_gain=0.42)
+    tone = np.sin(np.arange(16000 * 4) * 0.2).astype(np.float32)
+    levels = {"guide": 0.1, "loud": 0.4, "quiet": 0.1}
+    monkeypatch.setattr(karaoke, "_decode_mono", lambda p, sr, f="": tone * levels[p.name])
+
+    loud = karaoke._guide_gain(Path("guide"), [Path("loud")], mix)
+    quiet = karaoke._guide_gain(Path("guide"), [Path("quiet")], mix)
+    assert loud == 1.0  # wants 2.0, capped
+    assert quiet == pytest.approx(0.501, abs=0.01)
+
+    def broken(*args):
+        raise OSError("no ffmpeg")
+
+    monkeypatch.setattr(karaoke, "_decode_mono", broken)
+    assert karaoke._guide_gain(Path("guide"), [Path("loud")], mix) == 0.42
+
+
+def test_synth_melody_plays_through_low_confidence_notes(tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    librosa = pytest.importorskip("librosa")
+    sf = pytest.importorskip("soundfile")
+    t = np.arange(22050 * 2) / 22050
+    sf.write(tmp_path / "v.wav", 0.5 * np.sin(2 * np.pi * 220 * t), 22050)
+
+    def unsure_pyin(y, **kwargs):
+        n = 1 + len(y) // kwargs["hop_length"]
+        return np.full(n, 220.0), np.ones(n, bool), np.full(n, 0.05)
+
+    monkeypatch.setattr(librosa, "pyin", unsure_pyin)
+    out, _ = sf.read(karaoke.synthesize_guide_melody(tmp_path / "v.wav", tmp_path / "m.wav"))
+    middle = out[len(out) // 4 : 3 * len(out) // 4, 0]
+    assert np.sqrt(np.mean(middle**2)) > 0.05
+
+
+def _lrclib_item(track, artist, duration, synced="[00:01.00]synced", plain="plain"):
+    return {
+        "track_name": track,
+        "artist_name": artist,
+        "duration": duration,
+        "has_synced": bool(synced),
+        "synced_lyrics": synced,
+        "plain_lyrics": plain,
+    }
+
+
+def test_find_lyrics_picks_same_song_and_length(monkeypatch):
+    queries = []
+    results = [
+        _lrclib_item("Last Christmas", "Wham!", 180, synced="[00:01.00]short edit"),
+        _lrclib_item("Last Christmas (Remastered)", "Wham!", 262, synced="[00:01.00]right one"),
+        _lrclib_item("Last Christmas", "Somebody Else", 263, synced="[00:01.00]cover"),
+        _lrclib_item("Christmas Tree Farm", "Wham!", 263, synced="[00:01.00]other song"),
+    ]
+
+    def search(query):
+        queries.append(query)
+        return results
+
+    monkeypatch.setattr(karaoke, "search_lrclib", search)
+    name = "Wham! - Last Christmas (Official Video) [E8gmARGvPlI].webm"
+    match = karaoke.find_lyrics(name, duration=263)
+    assert queries == ["Wham! Last Christmas"]
+    assert [(m.synced, m.text) for m in match] == [(True, "[00:01.00]right one"), (False, "plain")]
+
+    # No recording of a similar length: fall back to words without their timings.
+    far = karaoke.find_lyrics(name, duration=400, can_verify=True)
+    assert [(m.synced, m.text) for m in far] == [(False, "plain")]
+    assert karaoke.find_lyrics("Completely Different Thing", duration=263) == []
+
+
+def test_find_lyrics_bracketed_titles_and_unknown_artists(monkeypatch):
+    results = [_lrclib_item("Happy Xmas (War Is Over)", "John Lennon", 216)]
+    monkeypatch.setattr(karaoke, "search_lrclib", lambda query: results)
+    title = "Happy Xmas (War Is Over) (Ultimate Mix)"
+    # The title alone could be anyone's version, so it is only offered when it can be checked.
+    assert karaoke.find_lyrics(title, duration=216) == []
+    unsure = karaoke.find_lyrics(title, duration=216, can_verify=True)
+    assert [(m.synced, m.artist_known) for m in unsure] == [(True, False)]
+    assert karaoke.find_lyrics(title, artist="John Lennon", duration=216)[0].artist_known
+
+
+def test_words_per_line_tolerates_repeated_and_missing_words():
+    heard = [TimedWord(float(i), w, i + 0.5) for i, w in enumerate("One two three three four six".split())]
+    first, second, third = karaoke._words_per_line(["One two three", "four five six", "gone entirely"], heard)
+    assert [(w.text, w.start) for w in first] == [("One", 0.0), ("two", 1.0), ("three", 2.0)]
+    assert [(w.text, w.start) for w in second] == [("four", 4.0), ("five", 4.0), ("six", 5.0)]
+    assert third == []
+
+
+class _LineAligner:
+    """Aligns each line of text at the given start times, one word every 0.5s."""
+
+    def __init__(self, starts, clip_start=None):
+        self.starts, self.clip_start, self.clips = starts, clip_start, 0
+
+    def align(self, audio, text, language="en", original_split=False):
+        starts = self.starts
+        if not isinstance(audio, str):
+            self.clips += 1
+            starts = [self.clip_start]
+        segs = []
+        for start, line in zip(starts, text.split("\n"), strict=True):
+            words = [
+                SimpleNamespace(start=start + i * 0.5, end=start + i * 0.5 + 0.4, word=" " + w)
+                for i, w in enumerate(line.split())
+            ]
+            segs.append(SimpleNamespace(start=start, end=words[-1].end, text=line, words=words))
+        return SimpleNamespace(segments=segs)
+
+
+LINE_LRC = "[00:10.00]One two three\n[00:14.00]Four five\n[00:18.00]\n[00:30.00]Six seven\n"
+
+
+def test_add_word_timings_keeps_lines_and_repairs_lost_ones(monkeypatch):
+    np = pytest.importorskip("numpy")
+    aligner = _LineAligner([9.6, 14.2, 41.0], clip_start=0.5)  # loses its place on the last line
+    monkeypatch.setattr(karaoke, "_load_stable_aligner", lambda *a: aligner)
+    monkeypatch.setattr(karaoke, "_decode_mono", lambda *a: np.zeros(16000 * 60, np.float32))
+    lrc = karaoke.add_word_timings(LINE_LRC, Path("v.wav"), Path("m"))
+    assert lrc.splitlines()[2:] == [
+        "[00:10.00]<00:10.00>One <00:10.10>two <00:10.60>three",
+        "[00:14.00]<00:14.00>Four <00:14.70>five",
+        "[00:18.00]",
+        "[00:30.00]<00:30.00>Six <00:30.70>seven",
+    ]
+    assert aligner.clips == 1
+
+
+def test_add_word_timings_starts_early_when_the_line_was_already_being_sung(monkeypatch):
+    aligner = _LineAligner([10.0, 13.2, 30.0])  # "Four five" is sung at 13.2 and 13.7
+    monkeypatch.setattr(karaoke, "_load_stable_aligner", lambda *a: aligner)
+    lrc = karaoke.add_word_timings(LINE_LRC, Path("v.wav"), Path("m"))
+    assert "[00:13.20]<00:13.20>Four <00:13.70>five" in lrc
+
+
+def test_add_word_timings_shifts_for_intro_and_rejects_other_recordings(monkeypatch):
+    monkeypatch.setattr(karaoke, "_load_stable_aligner", lambda *a: _LineAligner([22.0, 26.0, 42.0]))
+    shifted = karaoke.add_word_timings(LINE_LRC, Path("v.wav"), Path("m"))
+    assert "[00:22.00]<00:22.00>One" in shifted
+    assert "[00:42.00]<00:42.00>Six" in shifted
+
+    monkeypatch.setattr(karaoke, "_load_stable_aligner", lambda *a: _LineAligner([5.0, 25.0, 60.0]))
+    assert karaoke.add_word_timings(LINE_LRC, Path("v.wav"), Path("m")) is None
+
+
+def _fake_stems(tmp_path):
+    voc = tmp_path / "abc_(Vocals)_model.mp3"
+    inst = tmp_path / "abc_(Instrumental)_model.mp3"
+    voc.write_bytes(b"v")
+    inst.write_bytes(b"i")
+    return {"output_dir": tmp_path, "stem_paths": [voc, inst], "model_dir": tmp_path / "models"}
+
+
+def test_bundle_uses_lrclib_only_when_asked_and_survives_failures(tmp_path, monkeypatch):
+    stems = _fake_stems(tmp_path)
+    monkeypatch.setattr(karaoke, "check_aligner", lambda: None)
+    monkeypatch.setattr(karaoke, "transcribe_vocals_to_lrc", lambda **k: "[00:01.00]heard\n")
+    found = [_lrclib_item("Song", "Band", None, synced="[00:01.00]looked up")]
+    monkeypatch.setattr(karaoke, "search_lrclib", lambda **k: found)
+
+    offline = karaoke.build_karaoke_bundle(title="Song", artist="Band", **stems)
+    assert offline["lrc_source"].startswith("whisper")
+    online = karaoke.build_karaoke_bundle(title="Song", artist="Band", lyrics_lookup=True, **stems)
+    assert online["lrc_source"] == "lrclib"
+    assert "Band" in online["lyrics_match"]
+    assert "looked up" in (tmp_path / "Song.lrc").read_text(encoding="utf-8")
+
+    def down(**kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(karaoke, "search_lrclib", down)
+    failed = karaoke.build_karaoke_bundle(title="Song", artist="Band", lyrics_lookup=True, **stems)
+    assert failed["lrc_source"].startswith("whisper")
+
+
+def test_bundle_realigns_when_lrclib_timing_is_for_another_recording(tmp_path, monkeypatch):
+    stems = _fake_stems(tmp_path)
+    monkeypatch.setattr(karaoke, "check_aligner", lambda: "stable-ts")
+    monkeypatch.setattr(karaoke, "search_lrclib", lambda **k: [_lrclib_item("Song", "Band", None, LINE_LRC)])
+    monkeypatch.setattr(karaoke, "add_word_timings", lambda *a, **k: None)
+    monkeypatch.setattr(karaoke, "_media_duration", lambda p: None)
+    seen = {}
+
+    def align(**kwargs):
+        seen.update(kwargs)
+        return "[00:02.00]realigned\n"
+
+    monkeypatch.setattr(karaoke, "align_lyrics_to_vocals", align)
+    meta = karaoke.build_karaoke_bundle(title="Song", artist="Band", lyrics_lookup=True, **stems)
+    assert meta["lrc_source"] == "lrclib+aligned:small"
+    assert seen["plain_lyrics"] == "plain"
 
 
 def test_api_reprep_reuses_existing_lrc_and_validates_style(karaoke_client, monkeypatch):

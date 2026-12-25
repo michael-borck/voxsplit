@@ -39,6 +39,7 @@ dependencies = [
 [project.optional-dependencies]
 karaoke = [
     "faster-whisper>=1.0",
+    "av>=11,<19",  # faster-whisper 1.2.1 cannot open audio with PyAV 19
     "stable-ts>=2.17",
 ]
 dev = [

@@ -96,6 +96,20 @@ VoxSplit can prepare ready-to-import song packs (`<Title>.mp3` + word-timed Enha
   ```
   (Without `faster-whisper`, you can still paste existing timed `.lrc` lyrics to bundle cleanly with the instrumental `.mp3`.)
 - **Web UI**: toggle **Prep Karaoke Stage pack** before splitting (or click **Prep Karaoke Pack** on any finished job), edit lyrics inline if needed, and download the `.zip` (or `.mp3`/`.lrc` individually).
+- **Lyrics**: leave the box empty and VoxSplit looks the song up on
+  [LRCLIB](https://lrclib.net) by title, artist and length, checks the timings against the
+  vocals, and adds word timing. If there is no match it transcribes with Whisper. The lookup
+  sends only the title and artist; untick it in the UI, or pass `--no-lrclib`, to stay offline.
+- **Backing styles** (guide volume is set relative to each song's own backing):
+
+  | Style | What you hear |
+  |---|---|
+  | `dulled` (default) | Backing plus muffled lead vocal |
+  | `synth_melody` | Backing plus a synth playing the sung melody |
+  | `sing_along` | The original song, vocals kept |
+  | `guide_soft` / `guide_medium` | Backing plus a quiet / clear original vocal |
+  | `pure` | Backing only |
+
 - **Batch CLI**:
   ```bash
   voxsplit karaoke song1.mp3 song2.flac --out-dir ./karaoke-pack

@@ -72,10 +72,11 @@
             <span>Backing track style</span>
             <select id="karaoke-style">
               <option value="dulled" selected>Dulled vocals (Recommended — warm melody)</option>
+              <option value="sing_along">Sing-along (Original song, vocals kept)</option>
               <option value="synth_melody">Synth guide melody (No singer — flute/piano)</option>
               <option value="pure">Pure instrumental (No lead vocal)</option>
-              <option value="guide_soft">Subtle raw vocal guide (15%)</option>
-              <option value="guide_medium">Clear raw vocal guide (30%)</option>
+              <option value="guide_soft">Quiet original vocal</option>
+              <option value="guide_medium">Clear original vocal</option>
             </select>
           </label>
         </div>
@@ -84,6 +85,10 @@
             <span>Lyrics (optional — search LRCLIB, paste timed <code>.lrc</code>, or paste plain lyrics for forced alignment)</span>
             <button type="button" id="lrclib-search-btn" class="btn-chip">Search LRCLIB</button>
           </div>
+          <label class="checkbox-label" style="font-size:0.82rem">
+            <input type="checkbox" id="karaoke-lookup" checked />
+            <span>If left empty, look lyrics up on lrclib.net (sends the title and artist) before transcribing</span>
+          </label>
           <p id="lrclib-status" class="muted" style="margin:0.2rem 0" hidden></p>
           <div id="lrclib-results" class="lrclib-results" hidden></div>
           <textarea id="karaoke-lyrics" rows="3" placeholder="[00:12.50]Paste timed .lrc here, paste plain lyrics for alignment, or click Search LRCLIB…"></textarea>

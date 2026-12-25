@@ -235,6 +235,7 @@ class JobStore:
         guide_vocal: float = 0.0,
         backing_style: str | None = None,
         reuse_lrc: bool = False,
+        lyrics_lookup: bool = False,
     ) -> Job:
         """Queue Karaoke Stage packaging for an already-completed job."""
         with self._lock:
@@ -244,11 +245,13 @@ class JobStore:
             if job.status != "completed" or not job.files:
                 raise ValueError("Job must be completed with output stems before karaoke prep")
             effective_lyrics = lyrics_text
+            reused = False
             if reuse_lrc and not (effective_lyrics and effective_lyrics.strip()):
                 if job.karaoke_files and job.karaoke_files.get("lrc"):
                     existing_lrc = self.output_dir / job_id / str(job.karaoke_files["lrc"])
                     if existing_lrc.is_file():
                         effective_lyrics = existing_lrc.read_text(encoding="utf-8")
+                        reused = True
             job.karaoke = True
             job.karaoke_error = None
             job.status = "processing"
@@ -262,6 +265,8 @@ class JobStore:
                 "language": language,
                 "guide_vocal": guide_vocal,
                 "backing_style": backing_style,
+                "lyrics_lookup": lyrics_lookup,
+                "word_timings": not reused,  # Reused lyrics are kept exactly as they are.
             }
             future = self._executor.submit(self._run_karaoke_only, job_id, opts)
             self._futures[job_id] = future
@@ -381,6 +386,7 @@ class JobStore:
                             language=opts.get("language"),
                             guide_vocal=float(opts.get("guide_vocal") or 0.0),
                             backing_style=opts.get("backing_style"),
+                            lyrics_lookup=bool(opts.get("lyrics_lookup")),
                             progress_cb=on_progress,
                         )
                     except Exception as k_exc:
@@ -440,6 +446,8 @@ class JobStore:
                 language=opts.get("language"),
                 guide_vocal=float(opts.get("guide_vocal") or 0.0),
                 backing_style=opts.get("backing_style"),
+                lyrics_lookup=bool(opts.get("lyrics_lookup")),
+                word_timings=opts.get("word_timings", True),
                 progress_cb=on_progress,
             )
         except Exception as exc:
