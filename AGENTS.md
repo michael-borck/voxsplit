@@ -46,6 +46,10 @@ Server: http://127.0.0.1:8399 — `/api/health` reports the detected accelerator
 - Per-job progress: we monkey-patch `tqdm` inside `mdxc_separator`/`demucs_separator`
   during a run (single worker thread makes this safe). MDX-Net gets phase-level progress
   only.
+- Play-along sheets (`voxsplit/playalong.py`, `frontend/sheet.*`, `frontend/chords.js`): the server
+  stores chords in the song's own key; the browser does capo, key and easier-chord changes.
+  `lv-chordia` model files use an old pickle format, so they load through a tensors-only
+  unpickler. Don't replace it with `weights_only=False`.
 - `audioread` is a required-but-undeclared transitive dep (pinned in pyproject).
 
 ## Deployment target

@@ -42,6 +42,10 @@ karaoke = [
     "av>=11,<19",  # faster-whisper 1.2.1 cannot open audio with PyAV 19
     "stable-ts>=2.17",
 ]
+chords = [
+    "lv-chordia>=1.1,<2",
+    "beat-this>=1.1,<2",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",

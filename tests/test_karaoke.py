@@ -847,3 +847,16 @@ def test_pack_is_still_made_when_no_melody_is_found(tmp_path, monkeypatch):
     assert meta["melody"] is None
     with zipfile.ZipFile(tmp_path / meta["zip"]) as zf:
         assert sorted(zf.namelist()) == ["Rap.lrc", "Rap.mp3"]
+
+
+@pytest.mark.parametrize(("chosen", "used"), [("large-v3", "small"), ("medium", "small"), ("base", "base")])
+def test_lyrics_are_never_timed_with_the_larger_models(monkeypatch, tmp_path, chosen, used):
+    loaded = []
+    fake = SimpleNamespace(load_faster_whisper=lambda name, **kwargs: loaded.append(name) or object())
+    monkeypatch.setitem(sys.modules, "stable_whisper", fake)
+    karaoke._clear_whisper_cache()
+    try:
+        karaoke._load_stable_aligner(chosen, tmp_path)
+    finally:
+        karaoke._clear_whisper_cache()
+    assert loaded == [used]

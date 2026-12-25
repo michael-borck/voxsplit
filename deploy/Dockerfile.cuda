@@ -21,6 +21,8 @@ RUN pip install \
 
 RUN pip install "stable-ts>=2.17"
 
+RUN pip install "lv-chordia>=1.1,<2" "beat-this>=1.1,<2"
+
 COPY voxsplit ./voxsplit
 RUN pip install --no-deps --no-build-isolation -e .
 

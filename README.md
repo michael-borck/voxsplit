@@ -120,6 +120,25 @@ VoxSplit can prepare ready-to-import song packs (`<Title>.mp3` + word-timed Enha
   ```
   Then import `./karaoke-pack` in Karaoke Stage via **Add Song → Select Folder**.
 
+## Play-along sheets (guitar chords)
+
+Tick **Make a play-along sheet** before splitting, or click **Make Play-Along Sheet** on any
+finished job. VoxSplit works out the chords and opens them over the lyrics, so one person can
+play while another sings. It works on any recording, including songs with no sheet music.
+
+- Install the chord detector: `pip install 'voxsplit[karaoke,chords]'`. The CUDA Docker image
+  includes it. The first sheet downloads an 80 MB beat model.
+- Lyrics come from the job's karaoke pack. Without one, the sheet shows chords only.
+- **Key** moves the chords and the backing track to suit the singer. **Capo** is chosen for the
+  easiest shapes and can be changed.
+- **Easier chords** swaps some hard shapes for simpler ones (D for Bm, Fmaj7 for F) and lists
+  the swaps.
+- Practise with the singer, without, or with only the guitar, at full speed or slower. Use
+  **Print** for paper.
+
+Chords are detected by a model, so expect some mistakes, more often in songs with jazzy or
+fast-changing harmony.
+
 ## Architecture
 
 ```
@@ -127,6 +146,7 @@ browser (vanilla JS) ──► FastAPI (voxsplit/main.py)
                             ├── jobs.py     thread-safe job store, JSON persistence, 1-worker queue
                             ├── engine.py   python-audio-separator wrapper (lazy import + model cache)
                             ├── karaoke.py  MP3 backing track, Enhanced LRC (faster-whisper), ZIP pack
+                            ├── playalong.py chords and beats, practice audio in any key
                             └── data/       uploads (auto-cleaned), outputs, jobs.json, model weights
 ```
 

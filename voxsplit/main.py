@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import hmac
+import json
 import logging
 import os
 import re
@@ -19,8 +20,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from voxsplit import engine, karaoke
-from voxsplit.jobs import JobStore
+from voxsplit import engine, karaoke, playalong
+from voxsplit.jobs import Job, JobStore
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,7 @@ def health() -> dict:
         "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
         "karaoke_transcriber": karaoke.check_transcriber(),
         "karaoke_aligner": karaoke.check_aligner(),
+        "chord_detector": playalong.check_chord_detector(),
         "default_karaoke_model": karaoke.DEFAULT_KARAOKE_MODEL,
         "backing_styles": list(karaoke.BACKING_STYLES),
         "whisper_models": list(karaoke.WHISPER_MODELS),
@@ -190,6 +192,7 @@ async def create_job(
     guide_vocal: float = Form(0.0),
     backing_style: str | None = Form(None),
     lyrics_lookup: bool = Form(True),
+    play_along: bool = Form(False),
 ) -> dict:
     if not engine.is_known_model(model):
         raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
@@ -254,7 +257,7 @@ async def create_job(
         job_id=job_id,
         karaoke_enabled=karaoke_mode,
     )
-    store.submit(job, input_path, karaoke_opts=karaoke_opts)
+    store.submit(job, input_path, karaoke_opts=karaoke_opts, play_along=play_along)
     return job.to_dict()
 
 
@@ -333,6 +336,66 @@ def update_karaoke_lrc(job_id: str, body: LrcUpdateRequest) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"karaoke_files": updated}
+
+
+@app.post("/api/jobs/{job_id}/play-along", dependencies=[Depends(_verify_request_security)])
+def make_play_along(job_id: str) -> dict:
+    try:
+        return store.submit_play_along(job_id).to_dict()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _play_along_chords(job_id: str) -> tuple[Job, dict]:
+    job = store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    path = OUTPUT_DIR / job_id / (job.chords or "")
+    if not job.chords or not path.is_file():
+        raise HTTPException(status_code=404, detail="This job has no play-along sheet yet")
+    return job, json.loads(path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/jobs/{job_id}/play-along", dependencies=[Depends(_verify_request_security)])
+def get_play_along(job_id: str) -> dict:
+    """Everything the sheet page needs: the chords, plus the lyrics if there is a karaoke pack."""
+    job, chords = _play_along_chords(job_id)
+    pack = job.karaoke_files or {}
+    lrc_path = OUTPUT_DIR / job_id / str(pack.get("lrc") or "")
+    vocals, _, _ = karaoke.classify_stems([OUTPUT_DIR / job_id / name for name in job.files])
+    return {
+        **chords,
+        "title": pack.get("title") or karaoke.clean_media_title(job.filename),
+        "artist": pack.get("artist"),
+        "lrc": lrc_path.read_text(encoding="utf-8") if lrc_path.is_file() else None,
+        "has_vocals": vocals is not None,
+    }
+
+
+@app.get(
+    "/api/jobs/{job_id}/play-along/audio/{part}",
+    response_class=FileResponse,
+    dependencies=[Depends(_verify_request_security)],
+)
+def play_along_audio(job_id: str, part: str, key: int = 0) -> FileResponse:
+    """The song or its backing at standard tuning, ``key`` semitones up or down."""
+    if part not in playalong.AUDIO_PARTS:
+        raise HTTPException(status_code=404, detail="Unknown audio")
+    if abs(key) > playalong.MAX_KEY_SHIFT:
+        limit = playalong.MAX_KEY_SHIFT
+        raise HTTPException(status_code=400, detail=f"key must be between -{limit} and {limit}")
+    job, chords = _play_along_chords(job_id)
+    job_dir = OUTPUT_DIR / job_id
+    path = job_dir / "play-along" / f"{part}{key:+d}.mp3"
+    if not path.is_file():
+        cents = 100 * key - float(chords.get("tuning_cents") or 0)
+        try:
+            playalong.render_audio([job_dir / name for name in job.files], part, cents, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return FileResponse(path, media_type="audio/mpeg")
 
 
 @app.get(

@@ -13,6 +13,10 @@ lifting:
 - [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator)
   (nomadkaraoke) — the headless engine VoxSplit wraps: model registry, downloads,
   and inference for every model listed in our UI.
+- [lv-chordia](https://github.com/music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition)
+  (MIT, Junyan Jiang, Ke Chen, Wei Li & Gus Xia) and
+  [Beat This!](https://github.com/CPJKU/beat_this) (MIT, Francesco Foscarin, Jan Schlüter &
+  colleagues at JKU Linz) — the chord and beat detection behind play-along sheets.
 - [FastAPI](https://github.com/tiangolo/fastapi), [Uvicorn](https://github.com/encode/uvicorn),
   [PyTorch](https://github.com/pytorch/pytorch), and
   [ONNX Runtime](https://github.com/microsoft/onnxruntime) — the server and

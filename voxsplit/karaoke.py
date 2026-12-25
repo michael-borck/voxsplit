@@ -102,6 +102,8 @@ _MAX_SYNCED_CANDIDATES = 3
 
 # <Title>.melody.json: see KARAOKE_PACK.md. Karaoke Stage reads this, so bump the version
 # if the meaning of a field changes.
+CHORDS_FILE = "chords.json"  # Written per job by playalong.build_chords.
+
 _MELODY_VERSION = 1
 _MELODY_STEP_SECONDS = 0.02
 
@@ -861,10 +863,20 @@ def _load_whisper_model(whisper_model: str, model_dir: Path):
     return model
 
 
+def _aligner_size(whisper_model: str) -> str:
+    """Model used to time lyrics that are already known.
+
+    The larger models hear words better but place them worse: on slow songs with long gaps
+    they lose their place completely, where "small" stays within a fraction of a second.
+    """
+    return "small" if whisper_model in ("medium", "large-v3") else whisper_model
+
+
 def _load_stable_aligner(whisper_model: str, model_dir: Path):
     global _cached_aligner_key, _cached_aligner_model
     import stable_whisper
 
+    whisper_model = _aligner_size(whisper_model)
     device, compute_type = _whisper_device()
     cache_dir = model_dir / "whisper"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1206,6 +1218,25 @@ def write_karaoke_zip(
     return zip_path
 
 
+def _rebuild_zip(output_dir: Path, meta: dict) -> None:
+    extras = [output_dir / meta[key] for key in ("vocals", "melody", "chords") if meta.get(key)]
+    write_karaoke_zip(
+        output_dir / meta["mp3"],
+        output_dir / meta["lrc"],
+        output_dir / meta["zip"],
+        [p for p in extras if p.is_file()],
+    )
+
+
+def add_chords_to_pack(output_dir: Path, karaoke_meta: dict) -> dict:
+    """Put the job's chords in its pack as ``<Title>.chords.json`` and rebuild the ZIP."""
+    updated = dict(karaoke_meta)
+    updated["chords"] = f"{karaoke_meta['title']}.chords.json"
+    shutil.copy2(output_dir / CHORDS_FILE, output_dir / updated["chords"])
+    _rebuild_zip(output_dir, updated)
+    return updated
+
+
 def build_karaoke_bundle(
     output_dir: Path,
     stem_paths: list[Path],
@@ -1224,7 +1255,8 @@ def build_karaoke_bundle(
     """Create ``<Title>.mp3``, ``<Title>.lrc``, and ``<Title>.zip`` in ``output_dir``.
 
     The pack also holds ``<Title>.melody.json`` for scoring and, for the ``vocal_slider``
-    style, ``<Title>.vocals.mp3``. KARAOKE_PACK.md describes the files.
+    style, ``<Title>.vocals.mp3``. Chords are included if the job has a play-along sheet.
+    KARAOKE_PACK.md describes the files.
 
     Lyrics strategy:
     1. With no ``lyrics_text`` and ``lyrics_lookup`` on -> look the song up on LRCLIB.
@@ -1343,7 +1375,7 @@ def build_karaoke_bundle(
         if vocals is None:
             raise RuntimeError("Could not locate a Vocals stem for forced alignment.")
         lrc_content = align_lyrics_to_vocals(plain_lyrics=lyrics_text, **common)
-        lrc_source = f"{'lrclib+' if match is not None else ''}aligned:{whisper_model}"
+        lrc_source = f"{'lrclib+' if match is not None else ''}aligned:{_aligner_size(whisper_model)}"
     elif lrc_content is None:
         if vocals is None:
             raise RuntimeError(
@@ -1356,10 +1388,7 @@ def build_karaoke_bundle(
     if progress_cb:
         progress_cb("packaging", 99.0)
     lrc_path.write_text(lrc_content, encoding="utf-8")
-    extras = [p for p, wanted in ((vocals_path, has_vocals_track), (melody_path, has_melody)) if wanted]
-    write_karaoke_zip(mp3_path, lrc_path, zip_path, extras)
-
-    return {
+    meta = {
         "title": clean_title,
         "artist": clean_artist,
         "mp3": mp3_path.name,
@@ -1367,18 +1396,22 @@ def build_karaoke_bundle(
         "zip": zip_path.name,
         "vocals": vocals_path.name if has_vocals_track else None,
         "melody": melody_path.name if has_melody else None,
+        "chords": None,
         "lrc_source": lrc_source,
         "lyrics_match": match.label if match is not None else None,
         "guide_vocal": guide,
         "backing_style": resolved_style,
     }
+    if (output_dir / CHORDS_FILE).is_file():
+        return add_chords_to_pack(output_dir, meta)
+    _rebuild_zip(output_dir, meta)
+    return meta
 
 
 def update_karaoke_lrc(output_dir: Path, karaoke_meta: dict, new_lrc_text: str) -> dict:
     """Validate updated LRC text, overwrite ``<Title>.lrc``, and rebuild ``<Title>.zip``."""
     mp3_path = output_dir / karaoke_meta["mp3"]
     lrc_path = output_dir / karaoke_meta["lrc"]
-    zip_path = output_dir / karaoke_meta["zip"]
     if not mp3_path.is_file():
         raise FileNotFoundError(f"Karaoke MP3 not found: {mp3_path.name}")
 
@@ -1388,8 +1421,7 @@ def update_karaoke_lrc(output_dir: Path, karaoke_meta: dict, new_lrc_text: str) 
         artist=karaoke_meta.get("artist"),
     )
     lrc_path.write_text(normalized, encoding="utf-8")
-    extras = [output_dir / karaoke_meta[key] for key in ("vocals", "melody") if karaoke_meta.get(key)]
-    write_karaoke_zip(mp3_path, lrc_path, zip_path, [p for p in extras if p.is_file()])
+    _rebuild_zip(output_dir, karaoke_meta)
 
     updated = dict(karaoke_meta)
     updated["lrc_source"] = "edited"

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Play-along sheet — VoxSplit</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/sheet.css" />
+</head>
+<body class="sheet-page">
+  <div class="sheet-bar" id="bar" hidden>
+    <div class="sheet-inner">
+      <audio id="audio" controls preload="metadata"></audio>
+      <div class="sheet-controls">
+        <label>Sound
+          <select id="part">
+            <option value="song">With singer</option>
+            <option value="backing">Without singer</option>
+            <option value="off">Guitar only</option>
+          </select>
+        </label>
+        <label>Guitar <input type="range" id="guitar" min="0" max="100" value="70" /></label>
+        <label>Speed
+          <select id="speed">
+            <option value="1">100%</option>
+            <option value="0.85">85%</option>
+            <option value="0.7">70%</option>
+            <option value="0.55">55%</option>
+          </select>
+        </label>
+        <label>Key <select id="key"></select></label>
+        <label>Capo <select id="capo"></select></label>
+        <label class="sheet-check"><input type="checkbox" id="easy" checked /> Easier chords</label>
+        <button type="button" class="btn-chip" id="print">Print</button>
+      </div>
+      <p class="muted" id="audio-status" role="status" hidden></p>
+      <div class="sheet-now" aria-hidden="true">
+        <div class="chord-card" id="now"></div>
+        <div class="chord-card next" id="next"></div>
+      </div>
+    </div>
+  </div>
+  <main class="sheet-inner">
+    <p id="message" class="empty" role="status">Loading…</p>
+    <div id="sheet" hidden>
+      <h1 id="title"></h1>
+      <p id="artist" class="muted"></p>
+      <p id="howto"></p>
+      <div id="shapes" class="chord-shapes"></div>
+      <div id="lines"></div>
+      <p class="muted sheet-foot">Chords are worked out by ear by a computer, so a few may be wrong. Trust your own ears.</p>
+    </div>
+  </main>
+  <script src="/lrc.js"></script>
+  <script src="/chords.js"></script>
+  <script src="/sheet.js"></script>
+</body>
+</html>

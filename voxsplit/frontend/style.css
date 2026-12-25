@@ -258,7 +258,12 @@ footer a { color: var(--accent-2); }
   border-top: 1px solid var(--border);
   display: flex;
   justify-content: center;
+  flex-direction: column;
 }
+
+#play-along-hint { margin: 0; }
+
+.play-along-panel { border-top: 1px solid var(--border); margin-top: 0.75rem; padding-top: 0.75rem; }
 
 .checkbox-label {
   display: inline-flex;

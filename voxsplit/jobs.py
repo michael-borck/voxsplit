@@ -13,7 +13,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from voxsplit import engine, karaoke
+from voxsplit import engine, karaoke, playalong
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,8 @@ class Job:
     karaoke: bool = False
     karaoke_files: dict | None = None
     karaoke_error: str | None = None
+    chords: str | None = None
+    chords_error: str | None = None
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None
@@ -50,6 +52,8 @@ class Job:
             "karaoke": self.karaoke,
             "karaoke_files": dict(self.karaoke_files) if self.karaoke_files else None,
             "karaoke_error": self.karaoke_error,
+            "chords": self.chords,
+            "chords_error": self.chords_error,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -69,6 +73,8 @@ class Job:
             karaoke=self.karaoke,
             karaoke_files=dict(self.karaoke_files) if self.karaoke_files else None,
             karaoke_error=self.karaoke_error,
+            chords=self.chords,
+            chords_error=self.chords_error,
             created_at=self.created_at,
             started_at=self.started_at,
             finished_at=self.finished_at,
@@ -76,8 +82,10 @@ class Job:
 
     def allowed_filenames(self) -> set[str]:
         names = set(self.files)
+        if self.chords:
+            names.add(self.chords)
         if self.karaoke_files:
-            for key in ("mp3", "lrc", "zip", "vocals", "melody"):
+            for key in ("mp3", "lrc", "zip", "vocals", "melody", "chords"):
                 val = self.karaoke_files.get(key)
                 if val:
                     names.add(str(val))
@@ -99,6 +107,8 @@ class Job:
             karaoke=bool(data.get("karaoke", False)),
             karaoke_files=dict(kf) if isinstance(kf, dict) else None,
             karaoke_error=data.get("karaoke_error"),
+            chords=Path(data["chords"]).name if data.get("chords") else None,
+            chords_error=data.get("chords_error"),
             created_at=float(data.get("created_at", time.time())),
             started_at=data.get("started_at"),
             finished_at=data.get("finished_at"),
@@ -161,6 +171,9 @@ class JobStore:
                         if not all(n and (job_dir / str(n)).is_file() for n in needed):
                             job.karaoke_files = None
                             dirty = True
+                    if job.chords and not (job_dir / job.chords).is_file():
+                        job.chords = None
+                        dirty = True
                 self._jobs[job.id] = job
             if dirty:
                 self._save_state_locked()
@@ -215,13 +228,14 @@ class JobStore:
         job: Job | str,
         input_path: Path,
         karaoke_opts: dict | None = None,
+        play_along: bool = False,
     ) -> None:
         job_id = job.id if isinstance(job, Job) else job
         with self._lock:
             if job_id not in self._jobs or job_id in self._cancelled:
                 return
             self._input_paths[job_id] = input_path
-            future = self._executor.submit(self._run, job_id, input_path, karaoke_opts)
+            future = self._executor.submit(self._run, job_id, input_path, karaoke_opts, play_along)
             self._futures[job_id] = future
 
     def submit_karaoke(
@@ -270,6 +284,22 @@ class JobStore:
             }
             future = self._executor.submit(self._run_karaoke_only, job_id, opts)
             self._futures[job_id] = future
+            self._save_state_locked()
+            return job.copy()
+
+    def submit_play_along(self, job_id: str) -> Job:
+        """Queue finding the chords of an already-completed job."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError("Job not found")
+            if job.status != "completed" or not job.files:
+                raise ValueError("Job must be completed with output stems before making a play-along sheet")
+            job.chords_error = None
+            job.status = "processing"
+            job.phase = "finding_chords"
+            job.progress = None
+            self._futures[job_id] = self._executor.submit(self._run_play_along_only, job_id)
             self._save_state_locked()
             return job.copy()
 
@@ -329,7 +359,28 @@ class JobStore:
 
         return on_progress
 
-    def _run(self, job_id: str, input_path: Path, karaoke_opts: dict | None = None) -> None:
+    def _find_chords(
+        self, job_id: str, stem_paths: list[Path], karaoke_files: dict | None
+    ) -> tuple[str | None, dict | None, str | None]:
+        """Return ``(chords, karaoke_files, error)``, with the chords added to any karaoke pack."""
+        out_dir = self.output_dir / job_id
+        try:
+            on_progress = self._make_progress_cb(job_id)
+            chords = playalong.build_chords(out_dir, stem_paths, self.model_dir, progress_cb=on_progress)
+            if karaoke_files:
+                karaoke_files = karaoke.add_chords_to_pack(out_dir, karaoke_files)
+            return chords, karaoke_files, None
+        except Exception as exc:
+            logger.warning("Finding chords failed for job %s: %s", job_id, exc)
+            return None, karaoke_files, f"{type(exc).__name__}: {exc}"
+
+    def _run(
+        self,
+        job_id: str,
+        input_path: Path,
+        karaoke_opts: dict | None = None,
+        play_along: bool = False,
+    ) -> None:
         with self._lock:
             if job_id in self._cancelled or job_id not in self._jobs:
                 should_run = False
@@ -393,10 +444,20 @@ class JobStore:
                         logger.warning("Karaoke prep failed for job %s: %s", job_id, k_exc)
                         karaoke_error = f"{type(k_exc).__name__}: {k_exc}"
 
+            chords: str | None = None
+            chords_error: str | None = None
+            if play_along:
+                with self._lock:
+                    cancelled = job_id in self._cancelled
+                if not cancelled:
+                    chords, karaoke_files, chords_error = self._find_chords(job_id, stem_paths, karaoke_files)
+
             with self._lock:
                 current = self._jobs.get(job_id)
                 if current is not None and job_id not in self._cancelled:
                     current.files = filenames
+                    current.chords = chords
+                    current.chords_error = chords_error
                     current.karaoke_files = karaoke_files
                     current.karaoke_error = karaoke_error
                     current.status = "completed"
@@ -470,3 +531,30 @@ class JobStore:
                     self._save_state_locked()
             if was_cancelled:
                 shutil.rmtree(self.output_dir / job_id, ignore_errors=True)
+
+    def _run_play_along_only(self, job_id: str) -> None:
+        with self._lock:
+            if job_id in self._cancelled or job_id not in self._jobs:
+                return
+            job = self._jobs[job_id]
+            stem_paths = [self.output_dir / job_id / name for name in job.files]
+            karaoke_files = dict(job.karaoke_files) if job.karaoke_files else None
+
+        chords, karaoke_files, error = self._find_chords(job_id, stem_paths, karaoke_files)
+        with self._lock:
+            current = self._jobs.get(job_id)
+            self._futures.pop(job_id, None)
+            was_cancelled = job_id in self._cancelled
+            self._cancelled.discard(job_id)
+            if current is not None and not was_cancelled:
+                if chords is not None:
+                    current.chords = chords
+                    current.karaoke_files = karaoke_files
+                current.chords_error = error
+                current.status = "completed"
+                current.phase = "done"
+                current.progress = 100.0
+                current.finished_at = time.time()
+                self._save_state_locked()
+        if was_cancelled:
+            shutil.rmtree(self.output_dir / job_id, ignore_errors=True)

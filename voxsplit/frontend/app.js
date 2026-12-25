@@ -7,6 +7,8 @@ const modelSelect = document.getElementById("model-select");
 const formatSelect = document.getElementById("format-select");
 const splitBtn = document.getElementById("split-btn");
 const karaokeToggle = document.getElementById("karaoke-toggle");
+const playAlongToggle = document.getElementById("play-along-toggle");
+const playAlongHint = document.getElementById("play-along-hint");
 const karaokeOptions = document.getElementById("karaoke-options");
 const karaokeHint = document.getElementById("karaoke-hint");
 const karaokeTitleInput = document.getElementById("karaoke-title");
@@ -33,6 +35,7 @@ let uploading = false;
 let maxUploadBytes = 500 * 1024 * 1024;
 let karaokeTranscriber = null;
 let karaokeAligner = null;
+let chordDetector = null;
 let defaultKaraokeModel = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt";
 let dragDepth = 0;
 const pollers = new Map();
@@ -133,6 +136,14 @@ karaokeToggle.addEventListener("change", () => {
       const hasDefault = Array.from(modelSelect.options).some((o) => o.value === defaultKaraokeModel);
       if (hasDefault) modelSelect.value = defaultKaraokeModel;
     }
+  }
+});
+
+playAlongToggle.addEventListener("change", () => {
+  // The karaoke step finds the lyrics that the chords go over.
+  if (playAlongToggle.checked && !karaokeToggle.checked) {
+    karaokeToggle.checked = true;
+    karaokeToggle.dispatchEvent(new Event("change"));
   }
 });
 
@@ -239,6 +250,10 @@ async function loadHealth() {
     }
     karaokeTranscriber = info.karaoke_transcriber || null;
     karaokeAligner = info.karaoke_aligner || null;
+    chordDetector = info.chord_detector || null;
+    playAlongToggle.disabled = !chordDetector;
+    playAlongHint.innerHTML = "Play-along sheets need <code>pip install 'voxsplit[chords]'</code>.";
+    playAlongHint.hidden = Boolean(chordDetector);
     if (info.default_karaoke_model) {
       defaultKaraokeModel = info.default_karaoke_model;
     }
@@ -370,6 +385,7 @@ splitBtn.addEventListener("click", async () => {
       form.append("lyrics_lookup", karaokeLookupToggle.checked ? "true" : "false");
       if (karaokeLangInput.value.trim()) form.append("language", karaokeLangInput.value.trim());
     }
+    if (playAlongToggle.checked) form.append("play_along", "true");
     const res = await fetch("/api/jobs", { method: "POST", body: form });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -477,6 +493,7 @@ const PHASE_LABELS = {
   tracking_melody: "Tracking the melody for scoring…",
   finding_lyrics: "Looking up lyrics on lrclib.net…",
   aligning: "Forced-aligning lyrics to vocals (stable-ts)…",
+  finding_chords: "Finding the chords and beats…",
   packaging: "Building Karaoke Stage pack (.mp3 + .lrc)…",
 };
 
@@ -521,6 +538,7 @@ function buildKaraokePanel(card, job) {
           <a class="btn-chip" href="${mp3Url}" download>.mp3</a>
           <a class="btn-chip" href="${lrcUrl}" download>.lrc</a>
           ${kf.vocals ? `<a class="btn-chip" href="${base}/${encodeURIComponent(kf.vocals)}${cacheBust}" download>.vocals.mp3</a>` : ""}
+          ${kf.chords ? `<a class="btn-chip" href="${base}/${encodeURIComponent(kf.chords)}${cacheBust}" download>.chords.json</a>` : ""}
           ${kf.melody ? `<a class="btn-chip" href="${base}/${encodeURIComponent(kf.melody)}${cacheBust}" download>.melody.json</a>` : ""}
           <button type="button" class="btn-chip edit-lrc-btn">Edit Lyrics</button>
           <button type="button" class="btn-chip reprep-karaoke-btn">Re-prep</button>
@@ -975,6 +993,47 @@ function buildKaraokePanel(card, job) {
   return panel;
 }
 
+function buildPlayAlongPanel(card, job) {
+  const panel = document.createElement("div");
+  panel.className = "play-along-panel";
+  const errHtml = job.chords_error ? `<p class="job-error">${escapeHtml(job.chords_error)}</p>` : "";
+  if (job.chords) {
+    const note = job.karaoke_files ? "" : " Prep a karaoke pack to add the lyrics.";
+    panel.innerHTML = `
+      ${errHtml}
+      <div class="karaoke-panel-head">
+        <span class="muted">Guitar chords for this song.${note}</span>
+        <a class="btn-chip primary" href="/sheet.html?job=${encodeURIComponent(job.id)}" target="_blank" rel="noopener">Open Play-Along Sheet</a>
+      </div>
+    `;
+    return panel;
+  }
+  panel.innerHTML = `
+    ${errHtml}
+    <div class="karaoke-panel-head">
+      <span class="muted">Want to play guitar along with this song?</span>
+      <button type="button" class="btn-chip make-sheet-btn">Make Play-Along Sheet</button>
+    </div>
+    <p class="muted sheet-status" role="status"></p>
+  `;
+  const button = panel.querySelector(".make-sheet-btn");
+  const status = panel.querySelector(".sheet-status");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/play-along`, { method: "POST" });
+      const body = await res.json().catch(() => ({ detail: res.statusText }));
+      if (!res.ok) throw new Error(body.detail || "Could not start");
+      renderJobBody(card, body);
+      pollJob(job.id);
+    } catch (err) {
+      status.textContent = `Error: ${err.message}`;
+      button.disabled = false;
+    }
+  });
+  return panel;
+}
+
 function mountPostKaraokeForm(
   formEl,
   card,
@@ -1135,6 +1194,8 @@ function renderJobBody(card, job) {
       job.karaoke_error || "",
       job.karaoke_files?.lrc_source || "",
       job.karaoke_files?.backing_style || "",
+      job.chords || "",
+      job.chords_error || "",
       job.finished_at || "",
     ].join(":");
     if (body.dataset.state !== completedSig) {
@@ -1155,6 +1216,7 @@ function renderJobBody(card, job) {
       body.innerHTML = "";
       body.appendChild(ul);
       body.appendChild(buildKaraokePanel(card, job));
+      if (job.chords || job.chords_error || chordDetector) body.appendChild(buildPlayAlongPanel(card, job));
     }
   } else {
     const baseLabel = PHASE_LABELS[job.phase] || (job.status === "queued" ? "Waiting in queue…" : "Processing…");
@@ -1245,6 +1307,6 @@ function escapeHtml(s) {
   }[c]));
 }
 
-loadHealth();
+// Job cards depend on what the server can do, so ask that first.
+loadHealth().then(loadExistingJobs);
 loadModels();
-loadExistingJobs();
