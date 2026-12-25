@@ -383,11 +383,40 @@ function buildKaraokePanel(card, job) {
           <a class="btn-chip primary" href="${zipUrl}" download>Download ZIP</a>
           <a class="btn-chip" href="${mp3Url}" download>.mp3</a>
           <a class="btn-chip" href="${lrcUrl}" download>.lrc</a>
-          <button type="button" class="btn-chip edit-lrc-btn">Edit LRC</button>
+          <button type="button" class="btn-chip edit-lrc-btn">Edit Lyrics</button>
         </div>
       </div>
       <div class="lrc-editor" hidden>
-        <textarea class="lrc-textarea" rows="8" spellcheck="false"></textarea>
+        <div class="lrc-player-bar">
+          <div class="lrc-track-tabs">
+            <button type="button" class="btn-chip track-btn active" data-track="vocals">Vocals</button>
+            <button type="button" class="btn-chip track-btn" data-track="mp3">Instrumental</button>
+            <button type="button" class="btn-chip speed-btn" title="Toggle playback speed">1.0&times;</button>
+          </div>
+          <audio controls preload="metadata" class="lrc-audio"></audio>
+        </div>
+        <div class="karaoke-preview" aria-live="off">
+          <span class="preview-placeholder">Press Play or click any timestamp to preview sync…</span>
+        </div>
+        <div class="lrc-toolbar">
+          <div class="lrc-mode-tabs">
+            <button type="button" class="btn-chip mode-btn active" data-mode="visual">Visual (Sync-Safe)</button>
+            <button type="button" class="btn-chip mode-btn" data-mode="raw">Raw LRC</button>
+          </div>
+          <div class="lrc-shift-controls">
+            <span class="muted">Shift all:</span>
+            <button type="button" class="btn-chip shift-all-btn" data-delta="-0.25">&minus;250ms</button>
+            <button type="button" class="btn-chip shift-all-btn" data-delta="-0.05">&minus;50ms</button>
+            <button type="button" class="btn-chip shift-all-btn" data-delta="0.05">+50ms</button>
+            <button type="button" class="btn-chip shift-all-btn" data-delta="0.25">+250ms</button>
+            <button type="button" class="btn-chip add-line-btn" title="Add line at current audio time">+ Line</button>
+          </div>
+        </div>
+        <div class="lrc-visual-hint muted">
+          Edit words safely without touching timestamps. Click <strong>▶</strong> to play a line, <strong>Alt+Click</strong> a word to jump to it, or <strong>⏱</strong> to snap a line to the current audio time.
+        </div>
+        <div class="lrc-lines"></div>
+        <textarea class="lrc-textarea" rows="10" spellcheck="false" hidden></textarea>
         <div class="lrc-editor-actions">
           <span class="lrc-status muted"></span>
           <button type="button" class="primary save-lrc-btn">Save &amp; Rebuild ZIP</button>
@@ -397,23 +426,343 @@ function buildKaraokePanel(card, job) {
 
     const editBtn = panel.querySelector(".edit-lrc-btn");
     const editor = panel.querySelector(".lrc-editor");
+    const audioEl = panel.querySelector(".lrc-audio");
+    const previewEl = panel.querySelector(".karaoke-preview");
+    const linesEl = panel.querySelector(".lrc-lines");
+    const visualHintEl = panel.querySelector(".lrc-visual-hint");
     const textarea = panel.querySelector(".lrc-textarea");
     const statusEl = panel.querySelector(".lrc-status");
     const saveBtn = panel.querySelector(".save-lrc-btn");
+    const speedBtn = panel.querySelector(".speed-btn");
+    const vocalsBtn = panel.querySelector('.track-btn[data-track="vocals"]');
+    const mp3Btn = panel.querySelector('.track-btn[data-track="mp3"]');
+    const visualModeBtn = panel.querySelector('.mode-btn[data-mode="visual"]');
+    const rawModeBtn = panel.querySelector('.mode-btn[data-mode="raw"]');
+    const addLineBtn = panel.querySelector(".add-line-btn");
+
+    let doc = { meta: [], lines: [] };
+    let mode = "visual";
+    let loaded = false;
+    let trackUrls = { vocals: null, mp3: mp3Url };
+    let activeTrack = "mp3";
+    let rafId = null;
+    let lastActiveKey = "";
+
+    function setTrack(which) {
+      const url = trackUrls[which] || trackUrls.mp3;
+      if (!url) return;
+      const wasPlaying = !audioEl.paused;
+      const prevTime = audioEl.currentTime || 0;
+      activeTrack = which;
+      vocalsBtn.classList.toggle("active", which === "vocals");
+      mp3Btn.classList.toggle("active", which === "mp3");
+      if (audioEl.getAttribute("src") !== url) {
+        audioEl.src = url;
+        audioEl.addEventListener(
+          "loadedmetadata",
+          () => {
+            if (prevTime > 0 && prevTime < audioEl.duration) {
+              audioEl.currentTime = prevTime;
+            }
+            if (wasPlaying) audioEl.play().catch(() => {});
+          },
+          { once: true }
+        );
+      }
+    }
+
+    function seekAndPlay(seconds) {
+      const target = Math.max(0, Number(seconds) || 0);
+      if (!audioEl.getAttribute("src")) setTrack(activeTrack);
+      audioEl.currentTime = target;
+      audioEl.play().catch(() => {});
+      updateSyncHighlight();
+    }
+
+    function sizeWordInput(input) {
+      const len = Math.max(2, Math.min(28, (input.value || "").length + 1));
+      input.style.width = `${len + 0.6}ch`;
+    }
+
+    function renderVisualLines() {
+      linesEl.innerHTML = "";
+      if (doc.lines.length === 0) {
+        linesEl.innerHTML = '<p class="muted" style="margin:0.5rem 0">No timed lines yet — click + Line or switch to Raw LRC.</p>';
+        return;
+      }
+
+      doc.lines.forEach((line, lineIdx) => {
+        const row = document.createElement("div");
+        row.className = line.isBreak ? "lrc-row lrc-break-row" : "lrc-row";
+        row.dataset.lineIndex = String(lineIdx);
+
+        if (line.isBreak) {
+          row.innerHTML = `
+            <button type="button" class="lrc-seek-btn" title="Jump to break">&#9654; ${VoxLrc.formatTimestamp(line.time)}</button>
+            <span class="lrc-break-label">— instrumental break —</span>
+            <button type="button" class="lrc-icon-btn remove-line-btn" title="Remove break">&times;</button>
+          `;
+          row.querySelector(".lrc-seek-btn").addEventListener("click", () => seekAndPlay(line.time));
+          row.querySelector(".remove-line-btn").addEventListener("click", () => {
+            doc.lines.splice(lineIdx, 1);
+            renderVisualLines();
+          });
+          linesEl.appendChild(row);
+          return;
+        }
+
+        const seekBtn = document.createElement("button");
+        seekBtn.type = "button";
+        seekBtn.className = "lrc-seek-btn";
+        seekBtn.title = "Play from this line";
+        seekBtn.innerHTML = `&#9654; ${VoxLrc.formatTimestamp(line.time)}`;
+        seekBtn.addEventListener("click", () => seekAndPlay(line.time));
+        row.appendChild(seekBtn);
+
+        const content = document.createElement("div");
+        content.className = "lrc-row-content";
+
+        if (Array.isArray(line.words) && line.words.length > 0) {
+          line.words.forEach((word, wordIdx) => {
+            const input = document.createElement("input");
+            input.type = "text";
+            input.className = "word-chip";
+            input.value = word.text;
+            input.dataset.wordIndex = String(wordIdx);
+            input.title = `${VoxLrc.formatTimestamp(word.time)} — Alt+Click to play from this word`;
+            sizeWordInput(input);
+            input.addEventListener("input", () => {
+              word.text = input.value;
+              line.text = line.words.map((w) => w.text.trim()).filter(Boolean).join(" ");
+              input.classList.toggle("word-empty", !input.value.trim());
+              sizeWordInput(input);
+            });
+            input.addEventListener("click", (e) => {
+              if (e.altKey) {
+                e.preventDefault();
+                seekAndPlay(word.time);
+              }
+            });
+            content.appendChild(input);
+          });
+        } else {
+          const lineInput = document.createElement("input");
+          lineInput.type = "text";
+          lineInput.className = "line-text-input";
+          lineInput.value = line.text;
+          lineInput.addEventListener("input", () => {
+            line.text = lineInput.value;
+          });
+          content.appendChild(lineInput);
+        }
+        row.appendChild(content);
+
+        const tools = document.createElement("div");
+        tools.className = "lrc-row-tools";
+
+        const backBtn = document.createElement("button");
+        backBtn.type = "button";
+        backBtn.className = "lrc-icon-btn";
+        backBtn.textContent = "−.1s";
+        backBtn.title = "Shift this line 100ms earlier";
+        backBtn.addEventListener("click", () => {
+          VoxLrc.shiftLine(line, -0.1);
+          doc.lines.sort((a, b) => a.time - b.time);
+          renderVisualLines();
+        });
+
+        const fwdBtn = document.createElement("button");
+        fwdBtn.type = "button";
+        fwdBtn.className = "lrc-icon-btn";
+        fwdBtn.textContent = "+.1s";
+        fwdBtn.title = "Shift this line 100ms later";
+        fwdBtn.addEventListener("click", () => {
+          VoxLrc.shiftLine(line, 0.1);
+          doc.lines.sort((a, b) => a.time - b.time);
+          renderVisualLines();
+        });
+
+        const snapBtn = document.createElement("button");
+        snapBtn.type = "button";
+        snapBtn.className = "lrc-icon-btn";
+        snapBtn.textContent = "⏱";
+        snapBtn.title = "Snap this line's start time to current audio position";
+        snapBtn.addEventListener("click", () => {
+          VoxLrc.retimeLine(line, audioEl.currentTime || 0);
+          doc.lines.sort((a, b) => a.time - b.time);
+          renderVisualLines();
+          statusEl.textContent = `Line retimed to ${VoxLrc.formatTimestamp(line.time)}`;
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "lrc-icon-btn remove-line-btn";
+        delBtn.innerHTML = "&times;";
+        delBtn.title = "Delete this line";
+        delBtn.addEventListener("click", () => {
+          doc.lines.splice(lineIdx, 1);
+          renderVisualLines();
+        });
+
+        tools.append(backBtn, fwdBtn, snapBtn, delBtn);
+        row.appendChild(tools);
+        linesEl.appendChild(row);
+      });
+    }
+
+    function updateSyncHighlight() {
+      const t = audioEl.currentTime || 0;
+      const { lineIndex, wordIndex } = VoxLrc.findActivePosition(doc.lines, t);
+      const key = `${lineIndex}:${wordIndex}`;
+      if (key === lastActiveKey) return;
+      lastActiveKey = key;
+
+      linesEl.querySelectorAll(".lrc-row.active").forEach((el) => el.classList.remove("active"));
+      linesEl.querySelectorAll(".word-chip.active").forEach((el) => el.classList.remove("active"));
+
+      if (lineIndex < 0 || !doc.lines[lineIndex]) {
+        previewEl.innerHTML = '<span class="preview-placeholder">♪ Waiting for lyrics…</span>';
+        return;
+      }
+
+      const activeLine = doc.lines[lineIndex];
+      const activeRow = linesEl.querySelector(`.lrc-row[data-line-index="${lineIndex}"]`);
+      if (activeRow) {
+        activeRow.classList.add("active");
+        if (wordIndex >= 0) {
+          const activeWord = activeRow.querySelector(`.word-chip[data-word-index="${wordIndex}"]`);
+          if (activeWord) activeWord.classList.add("active");
+        }
+      }
+
+      if (activeLine.isBreak) {
+        previewEl.innerHTML = '<span class="preview-placeholder">♪ Instrumental break ♪</span>';
+        return;
+      }
+
+      if (Array.isArray(activeLine.words) && activeLine.words.length > 0) {
+        previewEl.innerHTML = activeLine.words
+          .map((w, idx) => {
+            const cls = idx < wordIndex ? "pv-sung" : idx === wordIndex ? "pv-current" : "pv-upcoming";
+            return `<span class="${cls}">${escapeHtml(w.text)}</span>`;
+          })
+          .join(" ");
+      } else {
+        previewEl.innerHTML = `<span class="pv-current">${escapeHtml(activeLine.text)}</span>`;
+      }
+    }
+
+    function stopRaf() {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    }
+
+    function startRaf() {
+      stopRaf();
+      const step = () => {
+        if (!editor.isConnected || editor.hidden || audioEl.paused) {
+          rafId = null;
+          return;
+        }
+        updateSyncHighlight();
+        rafId = requestAnimationFrame(step);
+      };
+      rafId = requestAnimationFrame(step);
+    }
+
+    audioEl.addEventListener("play", startRaf);
+    audioEl.addEventListener("pause", () => {
+      stopRaf();
+      updateSyncHighlight();
+    });
+    audioEl.addEventListener("seeked", updateSyncHighlight);
+    audioEl.addEventListener("timeupdate", updateSyncHighlight);
+
+    vocalsBtn.addEventListener("click", () => setTrack("vocals"));
+    mp3Btn.addEventListener("click", () => setTrack("mp3"));
+    speedBtn.addEventListener("click", () => {
+      const nextRate = audioEl.playbackRate < 0.9 ? 1.0 : 0.75;
+      audioEl.playbackRate = nextRate;
+      speedBtn.textContent = `${nextRate.toFixed(2).replace(/0$/, "")}×`;
+    });
+
+    function switchMode(nextMode) {
+      if (nextMode === mode) return;
+      if (nextMode === "raw") {
+        textarea.value = VoxLrc.serializeLrc(doc);
+        linesEl.hidden = true;
+        visualHintEl.hidden = true;
+        textarea.hidden = false;
+      } else {
+        doc = VoxLrc.parseLrc(textarea.value);
+        renderVisualLines();
+        textarea.hidden = true;
+        linesEl.hidden = false;
+        visualHintEl.hidden = false;
+      }
+      mode = nextMode;
+      visualModeBtn.classList.toggle("active", mode === "visual");
+      rawModeBtn.classList.toggle("active", mode === "raw");
+      lastActiveKey = "";
+      updateSyncHighlight();
+    }
+
+    visualModeBtn.addEventListener("click", () => switchMode("visual"));
+    rawModeBtn.addEventListener("click", () => switchMode("raw"));
+
+    panel.querySelectorAll(".shift-all-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (mode === "raw") doc = VoxLrc.parseLrc(textarea.value);
+        const delta = parseFloat(btn.dataset.delta);
+        VoxLrc.shiftAll(doc, delta);
+        if (mode === "raw") {
+          textarea.value = VoxLrc.serializeLrc(doc);
+        } else {
+          renderVisualLines();
+        }
+        lastActiveKey = "";
+        updateSyncHighlight();
+        const ms = Math.round(delta * 1000);
+        statusEl.textContent = `Shifted all lines by ${ms > 0 ? `+${ms}` : ms}ms (unsaved)`;
+      });
+    });
+
+    addLineBtn.addEventListener("click", () => {
+      if (mode === "raw") switchMode("visual");
+      const t = audioEl.currentTime || 0;
+      doc.lines.push({ id: Date.now(), time: t, isBreak: false, text: "New line", words: null });
+      doc.lines.sort((a, b) => a.time - b.time);
+      renderVisualLines();
+      statusEl.textContent = `Added line at ${VoxLrc.formatTimestamp(t)}`;
+    });
 
     editBtn.addEventListener("click", async () => {
       if (!editor.hidden) {
+        audioEl.pause();
+        stopRaf();
         editor.hidden = true;
         return;
       }
       editor.hidden = false;
+      if (loaded) return;
       statusEl.textContent = "Loading .lrc…";
       try {
         const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/karaoke/lrc`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        trackUrls = {
+          vocals: data.vocals_file ? `${base}/${encodeURIComponent(data.vocals_file)}` : null,
+          mp3: data.mp3_file ? `${base}/${encodeURIComponent(data.mp3_file)}` : mp3Url,
+        };
+        vocalsBtn.hidden = !trackUrls.vocals;
+        setTrack(trackUrls.vocals ? "vocals" : "mp3");
+        doc = VoxLrc.parseLrc(data.lrc || "");
         textarea.value = data.lrc || "";
-        statusEl.textContent = `Editing ${data.filename}`;
+        renderVisualLines();
+        loaded = true;
+        statusEl.textContent = `Editing ${data.filename} (${doc.lines.filter((l) => !l.isBreak).length} lines)`;
       } catch (err) {
         statusEl.textContent = `Could not load LRC: ${err.message}`;
       }
@@ -423,15 +772,19 @@ function buildKaraokePanel(card, job) {
       saveBtn.disabled = true;
       statusEl.textContent = "Saving & rebuilding ZIP…";
       try {
+        const lrcText = mode === "visual" ? VoxLrc.serializeLrc(doc) : textarea.value;
         const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/karaoke/lrc`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ lrc: textarea.value }),
+          body: JSON.stringify({ lrc: lrcText }),
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({ detail: res.statusText }));
           throw new Error(err.detail || "Save failed");
         }
+        doc = VoxLrc.parseLrc(lrcText);
+        textarea.value = VoxLrc.serializeLrc(doc);
+        if (mode === "visual") renderVisualLines();
         statusEl.textContent = "Saved! ZIP rebuilt and ready for Karaoke Stage.";
       } catch (err) {
         statusEl.textContent = `Error: ${err.message}`;

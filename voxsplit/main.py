@@ -259,10 +259,13 @@ def get_karaoke_lrc(job_id: str) -> dict:
     lrc_path = (job_dir / lrc_name).resolve()
     if not lrc_path.is_relative_to(job_dir) or not lrc_path.is_file():
         raise HTTPException(status_code=404, detail="LRC file not found")
+    vocals, _, _ = karaoke.classify_stems([job_dir / name for name in job.files])
     return {
         "filename": lrc_name,
         "title": job.karaoke_files.get("title"),
         "artist": job.karaoke_files.get("artist"),
+        "mp3_file": job.karaoke_files.get("mp3"),
+        "vocals_file": vocals.name if vocals and vocals.is_file() else None,
         "lrc": lrc_path.read_text(encoding="utf-8"),
     }
 

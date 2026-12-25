@@ -259,7 +259,10 @@ def test_api_karaoke_upload_edit_and_download(karaoke_client):
     # Read and edit LRC via API.
     lrc_get = karaoke_client.get(f"/api/jobs/{job_id}/karaoke/lrc")
     assert lrc_get.status_code == 200
-    assert "Coming out of my cage" in lrc_get.json()["lrc"]
+    lrc_payload = lrc_get.json()
+    assert "Coming out of my cage" in lrc_payload["lrc"]
+    assert lrc_payload["mp3_file"] == "Mr. Brightside.mp3"
+    assert lrc_payload["vocals_file"] and "(Vocals)" in lrc_payload["vocals_file"]
 
     lrc_put = karaoke_client.put(
         f"/api/jobs/{job_id}/karaoke/lrc",
