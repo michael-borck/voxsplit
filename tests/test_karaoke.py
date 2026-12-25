@@ -291,6 +291,80 @@ def test_guide_vocal_blend_invokes_ffmpeg_mix(tmp_path, monkeypatch):
     assert "alimiter" in cmd
 
 
+def test_dulled_and_synth_melody_backing_styles(tmp_path, monkeypatch):
+    ffmpeg_calls: list[list[str]] = []
+
+    def fake_ffmpeg(args):
+        ffmpeg_calls.append(args)
+        Path(args[-1]).write_bytes(b"ID3-styled")
+
+    def fake_synth(vocals_path, dst_wav, progress_cb=None):
+        dst_wav.write_bytes(b"RIFF-melody")
+        return dst_wav
+
+    monkeypatch.setattr(karaoke, "_run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(karaoke, "synthesize_guide_melody", fake_synth)
+
+    voc = tmp_path / "a_(Vocals)_m.mp3"
+    inst = tmp_path / "a_(Instrumental)_m.mp3"
+    voc.write_bytes(b"v")
+    inst.write_bytes(b"i")
+
+    # 1. Dulled vocals EQ preset
+    dst_dulled = tmp_path / "Dulled.mp3"
+    karaoke.ensure_karaoke_mp3(inst, [], dst_dulled, vocals=voc, backing_style="dulled")
+    cmd_dulled = " ".join(ffmpeg_calls[-1])
+    assert "lowpass=f=1800" in cmd_dulled
+    assert "highpass=f=180" in cmd_dulled
+    assert "volume=0.350" in cmd_dulled
+
+    # 2. Synth guide melody preset + temp file cleanup
+    dst_synth = tmp_path / "Synth.mp3"
+    karaoke.ensure_karaoke_mp3(inst, [], dst_synth, vocals=voc, backing_style="synth_melody")
+    cmd_synth = " ".join(ffmpeg_calls[-1])
+    assert "aecho=" in cmd_synth
+    assert not dst_synth.with_suffix(".melody.wav").exists()
+
+
+def test_api_reprep_reuses_existing_lrc_and_validates_style(karaoke_client, monkeypatch):
+    def fake_ffmpeg(args):
+        Path(args[-1]).write_bytes(b"ID3-dulled")
+
+    monkeypatch.setattr(karaoke, "_run_ffmpeg", fake_ffmpeg)
+
+    res = karaoke_client.post(
+        "/api/jobs",
+        files={"file": ("Ballad.mp3", b"fake-mp3", "audio/mpeg")},
+        data={
+            "output_format": "MP3",
+            "karaoke": "true",
+            "title": "Ballad",
+            "backing_style": "pure",
+            "lyrics": "[00:05.00]Original lyrics line",
+        },
+    )
+    assert res.status_code == 200
+    job_id = res.json()["id"]
+    done = _wait_completed(karaoke_client, job_id)
+    assert done["karaoke_files"]["backing_style"] == "pure"
+
+    # Unknown backing style rejected with 400
+    bad = karaoke_client.post(f"/api/jobs/{job_id}/karaoke", json={"backing_style": "kazoo"})
+    assert bad.status_code == 400
+
+    # Re-prep with reuse_lrc=True switches to dulled without needing Whisper or re-pasting lyrics
+    reprep = karaoke_client.post(
+        f"/api/jobs/{job_id}/karaoke",
+        json={"title": "Ballad", "backing_style": "dulled", "reuse_lrc": True},
+    )
+    assert reprep.status_code == 200
+    done2 = _wait_completed(karaoke_client, job_id)
+    assert done2["karaoke_error"] is None
+    assert done2["karaoke_files"]["backing_style"] == "dulled"
+    lrc = karaoke_client.get(f"/api/jobs/{job_id}/karaoke/lrc").json()["lrc"]
+    assert "Original lyrics line" in lrc
+
+
 def test_api_lrclib_search(karaoke_client, monkeypatch):
     def fake_search(query=None, track_name=None, artist_name=None):
         return [
@@ -462,6 +536,7 @@ def test_api_post_hoc_karaoke_and_failure_preserves_stems(karaoke_client, monkey
 def test_karaoke_cli_creates_folder_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(main_mod.engine, "run_separation", _fake_mp3_separation)
     monkeypatch.setattr(main_mod, "MODEL_DIR", tmp_path / "models")
+    monkeypatch.setattr(karaoke, "_run_ffmpeg", lambda args: Path(args[-1]).write_bytes(b"ID3-dulled"))
 
     song = tmp_path / "Jingle Bells.mp3"
     song.write_bytes(b"ID3-source")

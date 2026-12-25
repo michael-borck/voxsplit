@@ -233,6 +233,8 @@ class JobStore:
         whisper_model: str = karaoke.DEFAULT_WHISPER_MODEL,
         language: str | None = None,
         guide_vocal: float = 0.0,
+        backing_style: str | None = None,
+        reuse_lrc: bool = False,
     ) -> Job:
         """Queue Karaoke Stage packaging for an already-completed job."""
         with self._lock:
@@ -241,6 +243,12 @@ class JobStore:
                 raise KeyError("Job not found")
             if job.status != "completed" or not job.files:
                 raise ValueError("Job must be completed with output stems before karaoke prep")
+            effective_lyrics = lyrics_text
+            if reuse_lrc and not (effective_lyrics and effective_lyrics.strip()):
+                if job.karaoke_files and job.karaoke_files.get("lrc"):
+                    existing_lrc = self.output_dir / job_id / str(job.karaoke_files["lrc"])
+                    if existing_lrc.is_file():
+                        effective_lyrics = existing_lrc.read_text(encoding="utf-8")
             job.karaoke = True
             job.karaoke_error = None
             job.status = "processing"
@@ -249,10 +257,11 @@ class JobStore:
             opts = {
                 "title": title or karaoke.clean_media_title(job.filename),
                 "artist": artist,
-                "lyrics": lyrics_text,
+                "lyrics": effective_lyrics,
                 "whisper_model": whisper_model,
                 "language": language,
                 "guide_vocal": guide_vocal,
+                "backing_style": backing_style,
             }
             future = self._executor.submit(self._run_karaoke_only, job_id, opts)
             self._futures[job_id] = future
@@ -371,6 +380,7 @@ class JobStore:
                             whisper_model=opts.get("whisper_model") or karaoke.DEFAULT_WHISPER_MODEL,
                             language=opts.get("language"),
                             guide_vocal=float(opts.get("guide_vocal") or 0.0),
+                            backing_style=opts.get("backing_style"),
                             progress_cb=on_progress,
                         )
                     except Exception as k_exc:
@@ -429,6 +439,7 @@ class JobStore:
                 whisper_model=opts.get("whisper_model") or karaoke.DEFAULT_WHISPER_MODEL,
                 language=opts.get("language"),
                 guide_vocal=float(opts.get("guide_vocal") or 0.0),
+                backing_style=opts.get("backing_style"),
                 progress_cb=on_progress,
             )
         except Exception as exc:

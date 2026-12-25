@@ -39,7 +39,7 @@
       <div class="karaoke-toggle-row">
         <label class="checkbox-label">
           <input type="checkbox" id="karaoke-toggle" />
-          <span>Prep Karaoke Stage pack (<code>&lt;Title&gt;.mp3</code> + word-timed <code>.lrc</code>)</span>
+          <span>Convert to Karaoke (<code>&lt;Title&gt;.mp3</code> + word-timed <code>.lrc</code>)</span>
         </label>
       </div>
 
@@ -69,12 +69,13 @@
             <input type="text" id="karaoke-lang" placeholder="auto (or en, es, ja…)" maxlength="10" />
           </label>
           <label>
-            <span>Guide vocal blend</span>
-            <select id="karaoke-guide">
-              <option value="0" selected>None (0% — pure backing)</option>
-              <option value="0.12">Subtle (12% — soft melody guide)</option>
-              <option value="0.2">Medium (20% — clear guide)</option>
-              <option value="0.3">Strong (30% — practice)</option>
+            <span>Backing track style</span>
+            <select id="karaoke-style">
+              <option value="dulled" selected>Dulled vocals (Recommended — warm melody)</option>
+              <option value="synth_melody">Synth guide melody (No singer — flute/piano)</option>
+              <option value="pure">Pure instrumental (No lead vocal)</option>
+              <option value="guide_soft">Subtle raw vocal guide (15%)</option>
+              <option value="guide_medium">Clear raw vocal guide (30%)</option>
             </select>
           </label>
         </div>

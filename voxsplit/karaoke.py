@@ -28,6 +28,9 @@ WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3")
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 
+BACKING_STYLES = ("dulled", "synth_melody", "pure", "guide_soft", "guide_medium")
+DEFAULT_BACKING_STYLE = "dulled"
+
 _LRC_TIMESTAMP_RE = re.compile(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]")
 _AUDIO_EXT_RE = re.compile(r"\.(?:wav|mp3|flac|ogg|opus|m4a|aac|wma|webm|mp4|mkv|mov)$", re.IGNORECASE)
 _YT_ID_RE = re.compile(r"\s*\[[A-Za-z0-9_-]{8,15}\]\s*$")
@@ -88,6 +91,10 @@ def check_aligner() -> str | None:
 
 def is_known_whisper_model(name: str) -> bool:
     return name in WHISPER_MODELS
+
+
+def is_known_backing_style(style: str) -> bool:
+    return style in BACKING_STYLES
 
 
 def sanitize_song_title(raw: str) -> str:
@@ -369,29 +376,127 @@ def _run_ffmpeg(args: list[str]) -> None:
         raise RuntimeError(f"ffmpeg failed: {detail}")
 
 
+def synthesize_guide_melody(
+    vocals_path: Path,
+    dst_wav: Path,
+    progress_cb: Callable[[str, float | None], None] | None = None,
+) -> Path:
+    """Extract vocal pitch contour (F0) and synthesize a warm flute/piano guide melody WAV."""
+    try:
+        import librosa
+        import numpy as np
+        import soundfile as sf
+        from scipy.ndimage import gaussian_filter1d, median_filter
+    except ImportError as exc:
+        raise RuntimeError(
+            "Synth guide melody requires librosa, numpy, scipy, and soundfile."
+        ) from exc
+
+    if progress_cb:
+        progress_cb("synthesizing_melody", None)
+
+    analysis_sr = 22050
+    hop_length = 256
+    frame_length = 2048
+    out_sr = 44100
+
+    y, _ = librosa.load(str(vocals_path), sr=analysis_sr, mono=True)
+    if y.size == 0:
+        raise RuntimeError("Vocals stem is empty; cannot synthesize guide melody")
+
+    f0, _voiced_flag, voiced_prob = librosa.pyin(
+        y,
+        fmin=float(librosa.note_to_hz("C2")),
+        fmax=float(librosa.note_to_hz("C6")),
+        sr=analysis_sr,
+        frame_length=frame_length,
+        hop_length=hop_length,
+    )
+    rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
+    n_frames = min(len(f0), len(voiced_prob), len(rms))
+    f0 = f0[:n_frames]
+    voiced_prob = voiced_prob[:n_frames]
+    rms = rms[:n_frames]
+
+    rms_peak = float(np.max(rms)) if n_frames > 0 else 0.0
+    if rms_peak <= 1e-6:
+        raise RuntimeError("Vocals stem is silent; cannot synthesize guide melody")
+
+    active = np.isfinite(f0) & (voiced_prob >= 0.42) & (rms >= 0.04 * rms_peak)
+    if not np.any(active):
+        raise RuntimeError("No clear vocal pitch detected to synthesize a guide melody")
+
+    # Smooth pitch in MIDI space across active regions to eliminate octave glitches & jitter.
+    midi = np.full(n_frames, np.nan, dtype=np.float64)
+    midi[active] = librosa.hz_to_midi(f0[active])
+
+    # Interpolate tiny unvoiced gaps (<= ~90ms) so notes stay legato, then median + gaussian smooth.
+    valid_idx = np.flatnonzero(np.isfinite(midi))
+    filled_midi = np.interp(np.arange(n_frames), valid_idx, midi[valid_idx])
+    smoothed_midi = gaussian_filter1d(median_filter(filled_midi, size=7), sigma=1.4)
+    smoothed_hz = librosa.midi_to_hz(smoothed_midi)
+
+    # Smooth amplitude envelope so note starts/ends fade gently without clicks.
+    env = np.where(active, np.sqrt(np.clip(rms / rms_peak, 0.0, 1.0)), 0.0)
+    env = gaussian_filter1d(env.astype(np.float64), sigma=2.2)
+
+    duration = len(y) / float(analysis_sr)
+    n_out = max(1, int(round(duration * out_sr)))
+    frame_times = librosa.frames_to_time(np.arange(n_frames), sr=analysis_sr, hop_length=hop_length)
+    sample_times = np.linspace(0.0, duration, n_out, endpoint=False)
+
+    hz_samples = np.interp(sample_times, frame_times, smoothed_hz)
+    env_samples = np.interp(sample_times, frame_times, env)
+
+    # Warm flute/electric-piano harmonic blend (fundamental + soft 2nd & 3rd harmonics).
+    phase = 2.0 * np.pi * np.cumsum(hz_samples / float(out_sr))
+    wave = (0.68 * np.sin(phase) + 0.24 * np.sin(2.0 * phase) + 0.08 * np.sin(3.0 * phase)) * env_samples
+
+    peak = float(np.max(np.abs(wave)))
+    if peak > 1e-6:
+        wave = (wave / peak) * 0.45
+
+    stereo = np.stack([wave, wave], axis=-1).astype(np.float32)
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst_wav), stereo, out_sr, subtype="PCM_16")
+    return dst_wav
+
+
 def ensure_karaoke_mp3(
     instrumental: Path | None,
     backing_stems: list[Path],
     dst_mp3: Path,
     vocals: Path | None = None,
     guide_vocal: float = 0.0,
+    backing_style: str | None = None,
     bitrate: str = "192k",
+    progress_cb: Callable[[str, float | None], None] | None = None,
 ) -> Path:
     """Create the ``<Title>.mp3`` backing track required by Karaoke Stage.
 
-    When ``guide_vocal > 0`` (e.g. ``0.15``) and a ``vocals`` stem is available,
-    blends a subtle guide vocal back into the backing track so melody-heavy or
-    a cappella tracks remain easy to sing along to.
+    Supported ``backing_style`` values:
+    - ``"dulled"``: full backing track + lead vocals softened with warm low-pass EQ (~35%)
+    - ``"synth_melody"``: full backing track + synthesized guide melody instrument from vocals
+    - ``"pure"``: pure instrumental (no lead vocal)
+    - ``"guide_soft"``: subtle raw guide vocal (15%)
+    - ``"guide_medium"``: clear raw guide vocal (30%)
     """
     dst_mp3.parent.mkdir(parents=True, exist_ok=True)
     guide = max(0.0, min(0.5, float(guide_vocal or 0.0)))
+
+    # Resolve style while keeping legacy numeric `guide_vocal` backward-compatible.
+    style = backing_style
+    if not style:
+        style = "guide_custom" if guide > 0.0 else "pure"
+    elif style == "pure" and guide > 0.0:
+        style = "guide_custom"
 
     base_stems = [instrumental] if instrumental is not None else list(backing_stems)
     if not base_stems:
         raise ValueError("No instrumental or backing stems available to create karaoke MP3")
 
-    # Fast path: single instrumental MP3 with no guide vocal blend.
-    if len(base_stems) == 1 and guide <= 0.0:
+    # Fast path: single instrumental MP3 with pure style.
+    if len(base_stems) == 1 and style == "pure":
         src = base_stems[0]
         if src.suffix.lower() == ".mp3":
             if src.resolve() != dst_mp3.resolve():
@@ -400,10 +505,10 @@ def ensure_karaoke_mp3(
         _run_ffmpeg(["-i", str(src), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
         return dst_mp3
 
-    # Mix backing stems (+ optional subtle guide vocal) without halving loudness.
     inputs: list[str] = []
     filter_parts: list[str] = []
     mix_labels: list[str] = []
+    temp_melody: Path | None = None
 
     for idx, stem in enumerate(base_stems):
         inputs.extend(["-i", str(stem)])
@@ -411,25 +516,50 @@ def ensure_karaoke_mp3(
         filter_parts.append(f"[{idx}:a]volume=1.0[{label}]")
         mix_labels.append(f"[{label}]")
 
-    if guide > 0.0 and vocals is not None and vocals.is_file():
-        v_idx = len(base_stems)
-        inputs.extend(["-i", str(vocals)])
-        filter_parts.append(f"[{v_idx}:a]volume={guide:.3f}[gv]")
-        mix_labels.append("[gv]")
+    try:
+        has_vocals = vocals is not None and vocals.is_file()
+        if style == "dulled" and has_vocals:
+            v_idx = len(base_stems)
+            vol = guide if guide > 0.0 else 0.35
+            inputs.extend(["-i", str(vocals)])
+            filter_parts.append(
+                f"[{v_idx}:a]highpass=f=180,lowpass=f=1800,"
+                f"equalizer=f=3000:width_type=q:width=1:g=-8,volume={vol:.3f}[gv]"
+            )
+            mix_labels.append("[gv]")
+        elif style == "synth_melody" and has_vocals:
+            temp_melody = dst_mp3.with_suffix(".melody.wav")
+            synthesize_guide_melody(vocals, temp_melody, progress_cb=progress_cb)
+            m_idx = len(base_stems)
+            inputs.extend(["-i", str(temp_melody)])
+            filter_parts.append(
+                f"[{m_idx}:a]lowpass=f=3200,aecho=0.8:0.7:45:0.18,volume=0.55[mel]"
+            )
+            mix_labels.append("[mel]")
+        elif style in ("guide_soft", "guide_medium", "guide_custom") and has_vocals:
+            vol = {"guide_soft": 0.15, "guide_medium": 0.30}.get(style, guide)
+            if vol > 0.0:
+                v_idx = len(base_stems)
+                inputs.extend(["-i", str(vocals)])
+                filter_parts.append(f"[{v_idx}:a]volume={vol:.3f}[gv]")
+                mix_labels.append("[gv]")
 
-    if len(mix_labels) == 1:
-        _run_ffmpeg(["-i", str(base_stems[0]), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
+        if len(mix_labels) == 1:
+            _run_ffmpeg(["-i", str(base_stems[0]), "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)])
+            return dst_mp3
+
+        amix = (
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
+            "alimiter=limit=0.98"
+        )
+        filter_complex = ";".join([*filter_parts, amix])
+        _run_ffmpeg(
+            [*inputs, "-filter_complex", filter_complex, "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)]
+        )
         return dst_mp3
-
-    amix = (
-        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
-        "alimiter=limit=0.98"
-    )
-    filter_complex = ";".join([*filter_parts, amix])
-    _run_ffmpeg(
-        [*inputs, "-filter_complex", filter_complex, "-c:a", "libmp3lame", "-b:a", bitrate, str(dst_mp3)]
-    )
-    return dst_mp3
+    finally:
+        if temp_melody is not None:
+            temp_melody.unlink(missing_ok=True)
 
 
 def _clear_whisper_cache() -> None:
@@ -644,6 +774,7 @@ def build_karaoke_bundle(
     whisper_model: str = DEFAULT_WHISPER_MODEL,
     language: str | None = None,
     guide_vocal: float = 0.0,
+    backing_style: str | None = None,
     progress_cb: Callable[[str, float | None], None] | None = None,
 ) -> dict:
     """Create ``<Title>.mp3``, ``<Title>.lrc``, and ``<Title>.zip`` in ``output_dir``.
@@ -658,6 +789,7 @@ def build_karaoke_bundle(
     clean_title = sanitize_song_title(title)
     clean_artist = artist.strip() if artist and artist.strip() else None
     guide = max(0.0, min(0.5, float(guide_vocal or 0.0)))
+    resolved_style = backing_style or ("guide_custom" if guide > 0.0 else "pure")
 
     vocals, instrumental, backing = classify_stems(stem_paths)
     mp3_path = output_dir / f"{clean_title}.mp3"
@@ -666,7 +798,15 @@ def build_karaoke_bundle(
 
     if progress_cb:
         progress_cb("packaging", None)
-    ensure_karaoke_mp3(instrumental, backing, mp3_path, vocals=vocals, guide_vocal=guide)
+    ensure_karaoke_mp3(
+        instrumental,
+        backing,
+        mp3_path,
+        vocals=vocals,
+        guide_vocal=guide,
+        backing_style=resolved_style,
+        progress_cb=progress_cb,
+    )
 
     if lyrics_text and has_timed_lrc_lines(lyrics_text):
         lrc_content = normalize_user_lrc(lyrics_text, title=clean_title, artist=clean_artist)
@@ -716,6 +856,7 @@ def build_karaoke_bundle(
         "zip": zip_path.name,
         "lrc_source": lrc_source,
         "guide_vocal": guide,
+        "backing_style": resolved_style,
     }
 
 

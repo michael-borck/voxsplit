@@ -65,6 +65,8 @@ class KaraokePrepRequest(BaseModel):
     whisper_model: str = karaoke.DEFAULT_WHISPER_MODEL
     language: str | None = None
     guide_vocal: float = 0.0
+    backing_style: str | None = None
+    reuse_lrc: bool = False
 
 
 class LrcUpdateRequest(BaseModel):
@@ -137,6 +139,7 @@ def health() -> dict:
         "karaoke_transcriber": karaoke.check_transcriber(),
         "karaoke_aligner": karaoke.check_aligner(),
         "default_karaoke_model": karaoke.DEFAULT_KARAOKE_MODEL,
+        "backing_styles": list(karaoke.BACKING_STYLES),
         "whisper_models": list(karaoke.WHISPER_MODELS),
     }
 
@@ -184,6 +187,7 @@ async def create_job(
     whisper_model: str = Form(karaoke.DEFAULT_WHISPER_MODEL),
     language: str | None = Form(None),
     guide_vocal: float = Form(0.0),
+    backing_style: str | None = Form(None),
 ) -> dict:
     if not engine.is_known_model(model):
         raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
@@ -192,6 +196,8 @@ async def create_job(
         raise HTTPException(status_code=400, detail=f"Unsupported output format: {output_format}")
     if karaoke_mode and not karaoke.is_known_whisper_model(whisper_model):
         raise HTTPException(status_code=400, detail=f"Unknown Whisper model: {whisper_model}")
+    if backing_style is not None and not karaoke.is_known_backing_style(backing_style):
+        raise HTTPException(status_code=400, detail=f"Unknown backing style: {backing_style}")
     if not (0.0 <= guide_vocal <= 0.5):
         raise HTTPException(status_code=400, detail="guide_vocal must be between 0.0 and 0.5")
     safe_name = _sanitize_filename(file.filename or "upload")
@@ -235,6 +241,7 @@ async def create_job(
             "whisper_model": whisper_model,
             "language": language,
             "guide_vocal": guide_vocal,
+            "backing_style": backing_style,
         }
 
     job = store.create(
@@ -267,6 +274,8 @@ def delete_job(job_id: str) -> dict:
 def prep_karaoke_for_job(job_id: str, body: KaraokePrepRequest) -> dict:
     if not karaoke.is_known_whisper_model(body.whisper_model):
         raise HTTPException(status_code=400, detail=f"Unknown Whisper model: {body.whisper_model}")
+    if body.backing_style is not None and not karaoke.is_known_backing_style(body.backing_style):
+        raise HTTPException(status_code=400, detail=f"Unknown backing style: {body.backing_style}")
     if not (0.0 <= body.guide_vocal <= 0.5):
         raise HTTPException(status_code=400, detail="guide_vocal must be between 0.0 and 0.5")
     try:
@@ -278,6 +287,8 @@ def prep_karaoke_for_job(job_id: str, body: KaraokePrepRequest) -> dict:
             whisper_model=body.whisper_model,
             language=body.language,
             guide_vocal=body.guide_vocal,
+            backing_style=body.backing_style,
+            reuse_lrc=body.reuse_lrc,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
@@ -392,6 +403,7 @@ def _run_karaoke_cli(args: argparse.Namespace) -> None:
                 whisper_model=args.whisper_model,
                 language=args.language,
                 guide_vocal=args.guide_vocal,
+                backing_style=args.backing_style,
             )
             dst_mp3 = out_dir / bundle["mp3"]
             dst_lrc = out_dir / bundle["lrc"]
@@ -442,10 +454,16 @@ def main(argv: list[str] | None = None) -> None:
     kar_p.add_argument("--artist", default=None, help="Artist metadata for [ar:] LRC tag")
     kar_p.add_argument("--lyrics-file", default=None, help="Existing .lrc or plain lyrics .txt hint")
     kar_p.add_argument(
+        "--backing-style",
+        default=karaoke.DEFAULT_BACKING_STYLE,
+        choices=karaoke.BACKING_STYLES,
+        help="Backing track style: dulled (default), synth_melody, pure, guide_soft, guide_medium",
+    )
+    kar_p.add_argument(
         "--guide-vocal",
         type=float,
         default=0.0,
-        help="Optional guide vocal blend (0.0 to 0.5, e.g. 0.15 for a soft melody guide)",
+        help="Optional custom guide vocal gain (0.0 to 0.5)",
     )
     kar_p.add_argument("--zip", action="store_true", help="Also write <Title>.zip alongside MP3+LRC")
     kar_p.add_argument("--keep-stems", action="store_true", help="Keep raw separated stems")

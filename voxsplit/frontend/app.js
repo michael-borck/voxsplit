@@ -13,7 +13,7 @@ const karaokeTitleInput = document.getElementById("karaoke-title");
 const karaokeArtistInput = document.getElementById("karaoke-artist");
 const whisperModelSelect = document.getElementById("whisper-model");
 const karaokeLangInput = document.getElementById("karaoke-lang");
-const karaokeGuideSelect = document.getElementById("karaoke-guide");
+const karaokeStyleSelect = document.getElementById("karaoke-style");
 const karaokeLyricsInput = document.getElementById("karaoke-lyrics");
 const lrclibSearchBtn = document.getElementById("lrclib-search-btn");
 const lrclibStatus = document.getElementById("lrclib-status");
@@ -363,7 +363,7 @@ splitBtn.addEventListener("click", async () => {
       if (karaokeArtistInput.value.trim()) form.append("artist", karaokeArtistInput.value.trim());
       if (karaokeLyricsInput.value.trim()) form.append("lyrics", karaokeLyricsInput.value.trim());
       form.append("whisper_model", whisperModelSelect.value);
-      form.append("guide_vocal", karaokeGuideSelect.value);
+      form.append("backing_style", karaokeStyleSelect.value);
       if (karaokeLangInput.value.trim()) form.append("language", karaokeLangInput.value.trim());
     }
     const res = await fetch("/api/jobs", { method: "POST", body: form });
@@ -468,9 +468,19 @@ const PHASE_LABELS = {
   loading_model: "Loading model (downloads on first use)…",
   separating: "Separating stems…",
   writing: "Finalizing stems…",
+  synthesizing_melody: "Synthesizing guide melody from vocals…",
   transcribing: "Transcribing vocals to word-timed .lrc…",
   aligning: "Forced-aligning lyrics to vocals (stable-ts)…",
   packaging: "Building Karaoke Stage pack (.mp3 + .lrc)…",
+};
+
+const BACKING_STYLE_LABELS = {
+  dulled: "Dulled Vocals",
+  synth_melody: "Synth Guide Melody",
+  pure: "Pure Instrumental",
+  guide_soft: "Soft Vocal Guide",
+  guide_medium: "Clear Vocal Guide",
+  guide_custom: "Custom Guide",
 };
 
 function buildKaraokePanel(card, job) {
@@ -480,20 +490,22 @@ function buildKaraokePanel(card, job) {
   if (job.karaoke_files) {
     const kf = job.karaoke_files;
     const base = `/api/jobs/${encodeURIComponent(job.id)}/files`;
-    const zipUrl = `${base}/${encodeURIComponent(kf.zip)}`;
-    const mp3Url = `${base}/${encodeURIComponent(kf.mp3)}`;
-    const lrcUrl = `${base}/${encodeURIComponent(kf.lrc)}`;
+    const cacheBust = job.finished_at ? `?v=${Math.round(job.finished_at)}` : "";
+    const zipUrl = `${base}/${encodeURIComponent(kf.zip)}${cacheBust}`;
+    const mp3Url = `${base}/${encodeURIComponent(kf.mp3)}${cacheBust}`;
+    const lrcUrl = `${base}/${encodeURIComponent(kf.lrc)}${cacheBust}`;
     const sourceBadge = kf.lrc_source ? `<span class="pill">${escapeHtml(kf.lrc_source)}</span>` : "";
-    const guideBadge = kf.guide_vocal > 0
-      ? `<span class="pill">guide ${Math.round(kf.guide_vocal * 100)}%</span>`
-      : "";
+    const styleName = BACKING_STYLE_LABELS[kf.backing_style] || (
+      kf.guide_vocal > 0 ? `Guide ${Math.round(kf.guide_vocal * 100)}%` : "Pure Instrumental"
+    );
+    const styleBadge = `<span class="pill accel-mps">${escapeHtml(styleName)}</span>`;
 
     panel.innerHTML = `
       <div class="karaoke-panel-head">
         <div class="karaoke-panel-title">
           <strong>Karaoke Stage Pack</strong>
           <span class="muted">${escapeHtml(kf.title)}${kf.artist ? ` — ${escapeHtml(kf.artist)}` : ""}</span>
-          ${sourceBadge}${guideBadge}
+          ${styleBadge}${sourceBadge}
         </div>
         <div class="karaoke-panel-links">
           <a class="btn-chip primary" href="${zipUrl}" download>Download ZIP</a>
@@ -502,6 +514,10 @@ function buildKaraokePanel(card, job) {
           <button type="button" class="btn-chip edit-lrc-btn">Edit Lyrics</button>
           <button type="button" class="btn-chip reprep-karaoke-btn">Re-prep</button>
         </div>
+      </div>
+      <div class="karaoke-mp3-preview">
+        <span class="muted">Karaoke MP3</span>
+        <audio controls preload="none" src="${mp3Url}"></audio>
       </div>
       <div class="post-karaoke-form reprep-form" hidden></div>
       <div class="lrc-editor" hidden>
@@ -913,7 +929,10 @@ function buildKaraokePanel(card, job) {
 
     const reprepBtn = panel.querySelector(".reprep-karaoke-btn");
     const reprepForm = panel.querySelector(".reprep-form");
-    mountPostKaraokeForm(reprepForm, card, job, kf.title, kf.artist || "");
+    mountPostKaraokeForm(reprepForm, card, job, kf.title, kf.artist || "", {
+      hasExistingLrc: true,
+      initialStyle: kf.backing_style || "dulled",
+    });
     reprepBtn.addEventListener("click", () => {
       reprepForm.hidden = !reprepForm.hidden;
     });
@@ -932,7 +951,10 @@ function buildKaraokePanel(card, job) {
 
     const toggleBtn = panel.querySelector(".prep-karaoke-btn");
     const formEl = panel.querySelector(".post-karaoke-form");
-    mountPostKaraokeForm(formEl, card, job, defaultSongTitle(job.filename), "");
+    mountPostKaraokeForm(formEl, card, job, defaultSongTitle(job.filename), "", {
+      hasExistingLrc: false,
+      initialStyle: "dulled",
+    });
 
     toggleBtn.addEventListener("click", () => {
       formEl.hidden = !formEl.hidden;
@@ -942,7 +964,21 @@ function buildKaraokePanel(card, job) {
   return panel;
 }
 
-function mountPostKaraokeForm(formEl, card, job, initialTitle, initialArtist) {
+function mountPostKaraokeForm(
+  formEl,
+  card,
+  job,
+  initialTitle,
+  initialArtist,
+  { hasExistingLrc = false, initialStyle = "dulled" } = {}
+) {
+  const reuseHtml = hasExistingLrc
+    ? `<label class="checkbox-label" style="margin-top:0.5rem;font-size:0.82rem">
+         <input type="checkbox" class="pk-reuse-lrc" checked />
+         <span>Keep existing <code>.lrc</code> lyrics (fast backing-style switch)</span>
+       </label>`
+    : "";
+
   formEl.innerHTML = `
     <div class="karaoke-grid">
       <label>
@@ -968,15 +1004,17 @@ function mountPostKaraokeForm(formEl, card, job, initialTitle, initialArtist) {
         <input type="text" class="pk-lang" placeholder="auto" maxlength="10" />
       </label>
       <label>
-        <span>Guide vocal blend</span>
-        <select class="pk-guide">
-          <option value="0" selected>None (0% — pure backing)</option>
-          <option value="0.12">Subtle (12% — soft guide)</option>
-          <option value="0.2">Medium (20% — clear guide)</option>
-          <option value="0.3">Strong (30% — practice)</option>
+        <span>Backing track style</span>
+        <select class="pk-style">
+          <option value="dulled">Dulled vocals (Recommended — warm melody)</option>
+          <option value="synth_melody">Synth guide melody (No singer — flute/piano)</option>
+          <option value="pure">Pure instrumental (No lead vocal)</option>
+          <option value="guide_soft">Subtle raw vocal guide (15%)</option>
+          <option value="guide_medium">Clear raw vocal guide (30%)</option>
         </select>
       </label>
     </div>
+    ${reuseHtml}
     <div class="lyrics-field">
       <div class="lyrics-label-row">
         <span>Optional synced <code>.lrc</code> or plain lyrics (auto-aligned with stable-ts)</span>
@@ -993,11 +1031,17 @@ function mountPostKaraokeForm(formEl, card, job, initialTitle, initialArtist) {
 
   const titleEl = formEl.querySelector(".pk-title");
   const artistEl = formEl.querySelector(".pk-artist");
+  const styleEl = formEl.querySelector(".pk-style");
+  const reuseEl = formEl.querySelector(".pk-reuse-lrc");
   const lyricsEl = formEl.querySelector(".pk-lyrics");
   const statusEl = formEl.querySelector(".pk-status");
   const lrclibBtn = formEl.querySelector(".pk-lrclib-btn");
   const lrclibResEl = formEl.querySelector(".pk-lrclib-results");
   const submitBtn = formEl.querySelector(".pk-submit-btn");
+
+  if (Array.from(styleEl.options).some((o) => o.value === initialStyle)) {
+    styleEl.value = initialStyle;
+  }
 
   lrclibBtn.addEventListener("click", () => {
     const q = [artistEl.value.trim(), titleEl.value.trim()].filter(Boolean).join(" ");
@@ -1015,13 +1059,15 @@ function mountPostKaraokeForm(formEl, card, job, initialTitle, initialArtist) {
     submitBtn.disabled = true;
     statusEl.textContent = "Queuing karaoke prep…";
     try {
+      const pastedLyrics = lyricsEl.value.trim() || null;
       const payload = {
         title: titleEl.value.trim() || null,
         artist: artistEl.value.trim() || null,
         whisper_model: formEl.querySelector(".pk-whisper").value,
         language: formEl.querySelector(".pk-lang").value.trim() || null,
-        guide_vocal: parseFloat(formEl.querySelector(".pk-guide").value) || 0,
-        lyrics: lyricsEl.value.trim() || null,
+        backing_style: styleEl.value,
+        reuse_lrc: Boolean(reuseEl && reuseEl.checked && !pastedLyrics),
+        lyrics: pastedLyrics,
       };
       const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/karaoke`, {
         method: "POST",
@@ -1065,7 +1111,14 @@ function renderJobBody(card, job) {
       body.innerHTML = `<p class="job-error">${escapeHtml(job.error || "Unknown error")}</p>`;
     }
   } else if (job.status === "completed") {
-    const completedSig = `completed:${Boolean(job.karaoke_files)}:${job.karaoke_error || ""}:${job.karaoke_files?.lrc_source || ""}`;
+    const completedSig = [
+      "completed",
+      Boolean(job.karaoke_files),
+      job.karaoke_error || "",
+      job.karaoke_files?.lrc_source || "",
+      job.karaoke_files?.backing_style || "",
+      job.finished_at || "",
+    ].join(":");
     if (body.dataset.state !== completedSig) {
       body.dataset.state = completedSig;
       const ul = document.createElement("ul");
